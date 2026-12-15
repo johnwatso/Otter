@@ -11,7 +11,7 @@ struct OnboardingView: View {
     @EnvironmentObject private var loginItemService: LoginItemService
     @EnvironmentObject private var notificationService: NotificationService
 
-    /// Called with the connected share when the user finishes, so the main
+    /// Called with the last added share when the user finishes, so the main
     /// window can select it.
     private let onFinish: (NetworkShare?) -> Void
 
@@ -29,7 +29,7 @@ struct OnboardingView: View {
     @State private var address = ""
     @FocusState private var addressFocused: Bool
     @State private var connectionMessage: String?
-    @State private var connectedShareID: NetworkShare.ID?
+    @State private var addedShareID: NetworkShare.ID?
 
     init(initialStep: OnboardingStep = .welcome, onFinish: @escaping (NetworkShare?) -> Void = { _ in }) {
         _step = State(initialValue: initialStep)
@@ -50,10 +50,6 @@ struct OnboardingView: View {
         }
     }
 
-    private var connectedShare: NetworkShare? {
-        connectedShareID.flatMap { settings.share(id: $0) }
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             Group {
@@ -61,7 +57,6 @@ struct OnboardingView: View {
                 case .welcome: welcomePage
                 case .preferences: preferencesPage
                 case .connect: connectPage
-                case .success: successPage
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -220,10 +215,20 @@ struct OnboardingView: View {
 
     private var readySharesGroup: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Ready to add")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .padding(.leading, 4)
+            HStack {
+                Text("Ready to add")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if readyMountedShares.count + readySavedShares.count > 1 {
+                    if busyID == "add-all" {
+                        ProgressView().controlSize(.small)
+                    }
+                    Button("Add All", action: addAllReadyShares)
+                        .disabled(isConnecting)
+                }
+            }
+            .padding(.leading, 4)
 
             VStack(spacing: 0) {
                 ForEach(readyMountedShares) { suggestion in
@@ -307,51 +312,6 @@ struct OnboardingView: View {
         .onboardingGroup()
     }
 
-    private var successPage: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "checkmark")
-                .font(.system(size: 34, weight: .bold))
-                .foregroundStyle(.green)
-                .frame(width: 80, height: 80)
-                .background(Color.green.opacity(0.15), in: Circle())
-                .accessibilityHidden(true)
-
-            Text("\(connectedShare?.displayName ?? "Share") is connected")
-                .font(.largeTitle.bold())
-                .multilineTextAlignment(.center)
-
-            Text("Otter will automatically reconnect this share when needed.")
-                .font(.title3)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 420)
-
-            if let share = connectedShare {
-                HStack(spacing: 12) {
-                    OnboardingSymbolTile(symbol: "externaldrive.fill", tint: .secondary)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(share.displayName).font(.headline)
-                        HStack(spacing: 5) {
-                            Circle().fill(.green).frame(width: 7, height: 7)
-                            Text("Connected").font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                    Spacer(minLength: 8)
-                    Text(share.mountPath)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                .padding(12)
-                .onboardingGroup()
-                .padding(.horizontal, 40)
-                .padding(.top, 8)
-                .accessibilityElement(children: .combine)
-            }
-        }
-    }
-
     private func header(_ title: String, _ subtitle: String) -> some View {
         VStack(spacing: 6) {
             Text(title).font(.title.bold())
@@ -405,21 +365,12 @@ struct OnboardingView: View {
                 backButton(to: .preferences)
                     .disabled(isConnecting)
                 Spacer()
-                Button("Skip for Now") { finish(selecting: nil) }
-                    .onboardingSecondaryActionButton()
-                    .disabled(isConnecting)
-                    .keyboardShortcut(.defaultAction)
-
-            case .success:
-                Button("Add Another Share") {
-                    connectionMessage = nil
-                    go(.connect)
+                Button(addedShareID == nil ? "Skip for Now" : "Done") {
+                    finish(selecting: addedShareID)
                 }
                 .onboardingSecondaryActionButton()
-                Spacer()
-                Button("Start Using Otter") { finish(selecting: connectedShareID) }
-                    .onboardingPrimaryActionButton()
-                    .keyboardShortcut(.defaultAction)
+                .disabled(isConnecting)
+                .keyboardShortcut(.defaultAction)
             }
         }
     }
@@ -473,17 +424,17 @@ struct OnboardingView: View {
     }
 
     private func connect(using saved: SavedSMBShare, busyID: String? = nil) {
-        browse(id: busyID ?? saved.id) {
-            guard let url = saved.connectionURL else { throw MountServiceError.invalidURL }
-            guard await networkService.canReachServer(for: url, timeout: 2) else {
-                throw OnboardingError.unreachable(saved.host)
-            }
-            return try await appModel.shareBrowserService.browse(saved)
-        }
+        browse(id: busyID ?? saved.id) { try await browseSaved(saved) }
     }
 
-    /// Runs a macOS mount (sign-in and share picker) and adopts whatever it
-    /// mounted. Success is only shown once Otter reports the share connected.
+    private func browseSaved(_ saved: SavedSMBShare) async throws -> [MountedShareSuggestion] {
+        guard let url = saved.connectionURL else { throw MountServiceError.invalidURL }
+        guard await networkService.canReachServer(for: url, timeout: 2) else {
+            throw OnboardingError.unreachable(saved.host)
+        }
+        return try await appModel.shareBrowserService.browse(saved)
+    }
+
     private func browse(id: String, _ work: @escaping () async throws -> [MountedShareSuggestion]) {
         guard busyID == nil else { return }
         busyID = id
@@ -497,42 +448,39 @@ struct OnboardingView: View {
                     connectionMessage = "No share was selected."
                     return
                 }
-                await adopt(suggestions)
+                await addShares(mounted: suggestions, saved: [])
             } catch {
                 connectionMessage = "Couldn't connect: \(error.localizedDescription)"
             }
         }
     }
 
-    private func adopt(_ suggestions: [MountedShareSuggestion]) async {
-        var adopted: [NetworkShare] = []
-        for suggestion in suggestions {
-            if let existing = settings.shares.first(where: { $0.mountPath == suggestion.mountPath }) {
-                adopted.append(existing)
-            } else if !settings.isDuplicateShare(urlString: suggestion.urlString) {
-                let share = NetworkShare(
-                    displayName: suggestion.displayName,
-                    urlString: suggestion.urlString,
-                    mountPath: suggestion.mountPath
-                )
-                settings.addShare(share)
-                adopted.append(share)
-            }
+    private func addAllReadyShares() {
+        guard busyID == nil else { return }
+        let mounted = readyMountedShares
+        let saved = readySavedShares
+        busyID = "add-all"
+        connectionMessage = nil
+        Task {
+            defer { busyID = nil }
+            await addShares(mounted: mounted, saved: saved)
         }
+    }
 
-        guard let share = adopted.first else {
-            connectionMessage = "That share is already added."
-            return
+    private func addShares(mounted: [MountedShareSuggestion], saved: [SavedSMBShare]) async {
+        let summary = await OnboardingImport.run(mounted: mounted, saved: saved, browse: browseSaved) { suggestion in
+            guard !settings.isDuplicateShare(urlString: suggestion.urlString) else { return nil }
+            let share = NetworkShare(
+                displayName: suggestion.displayName,
+                urlString: suggestion.urlString,
+                mountPath: suggestion.mountPath
+            )
+            settings.addShare(share)
+            addedShareID = share.id
+            mountedShares.removeAll { $0.mountPath == suggestion.mountPath }
+            return await monitor.mount(share)
         }
-
-        await monitor.mount(share)
-        if monitor.status(for: share) == .connected {
-            connectedShareID = share.id
-            mountedShares.removeAll { $0.mountPath == share.mountPath }
-            go(.success)
-        } else {
-            connectionMessage = "\(share.displayName) was added but isn't connected yet. Skip for now and check it in Otter."
-        }
+        connectionMessage = summary.message
     }
 
     private func finish(selecting shareID: NetworkShare.ID?) {
@@ -587,10 +535,58 @@ struct OnboardingView: View {
 // MARK: - Flow helpers
 
 enum OnboardingStep: Int, CaseIterable {
-    case welcome, preferences, connect, success
+    case welcome, preferences, connect
 
-    /// The success screen keeps the last progress dot lit.
-    var progressIndex: Int { min(rawValue, Self.connect.rawValue) }
+    var progressIndex: Int { rawValue }
+}
+
+/// Keep native pickers sequential. Skipping a picker or failing to reach one
+/// server should not prevent the remaining independent entries being added.
+struct OnboardingImport {
+    private(set) var added = 0
+    private(set) var disconnected: [String] = []
+    private(set) var failed: [String] = []
+    private(set) var skipped: [String] = []
+
+    @MainActor
+    static func run(
+        mounted: [MountedShareSuggestion],
+        saved: [SavedSMBShare],
+        browse: (SavedSMBShare) async throws -> [MountedShareSuggestion],
+        adopt: (MountedShareSuggestion) async -> ShareOperationResult?
+    ) async -> Self {
+        var summary = Self()
+        func add(_ suggestions: [MountedShareSuggestion]) async {
+            for suggestion in suggestions {
+                guard let result = await adopt(suggestion) else { continue }
+                summary.added += 1
+                if case .failure = result { summary.disconnected.append(suggestion.displayName) }
+            }
+        }
+
+        await add(mounted)
+        for entry in saved {
+            do {
+                let suggestions = try await browse(entry)
+                if suggestions.isEmpty { summary.skipped.append(entry.displayName) }
+                await add(suggestions)
+            } catch {
+                summary.failed.append("\(entry.displayName): \(error.localizedDescription)")
+            }
+        }
+        return summary
+    }
+
+    var message: String {
+        var lines: [String] = []
+        if added > 0 { lines.append(added == 1 ? "1 share added." : "\(added) shares added.") }
+        if !disconnected.isEmpty { lines.append("Added but still disconnected: \(disconnected.joined(separator: ", ")).") }
+        if !skipped.isEmpty { lines.append("Skipped: \(skipped.joined(separator: ", ")).") }
+        lines += failed
+        if lines.isEmpty { return "Already added." }
+        if added > 0 { lines.append("Add another share or click Done.") }
+        return lines.joined(separator: "\n")
+    }
 }
 
 enum OnboardingAddress {

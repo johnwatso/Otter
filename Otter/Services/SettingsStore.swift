@@ -152,6 +152,14 @@ final class SettingsStore: ObservableObject {
         return result
     }
 
+    // An observed path can differ from the profile's initial path when
+    // another volume already occupies it. Keep the managed template intact.
+    func recordMountPath(_ path: String, for id: NetworkShare.ID) {
+        guard let index = shares.firstIndex(where: { $0.id == id }),
+              shares[index].mountPath != path else { return }
+        shares[index].mountPath = path
+    }
+
     func addShare(_ share: NetworkShare) {
         guard !isManagedShare(id: share.id) else { return }
         shares.append(share)
@@ -188,6 +196,7 @@ final class SettingsStore: ObservableObject {
         share.updatedAt = Date()
         if let managedTemplate = managedShareTemplates[id] {
             share = Self.enforceManagedConfiguration(managedTemplate, preservingRuntimeFrom: share)
+            share.mountPath = shares[index].mountPath
         }
         shares[index] = share
         removeFallbackCredentialsIfUnused(previousCachedIPAddresses, replacingWith: Set(share.cachedIPAddresses))
@@ -316,7 +325,8 @@ final class SettingsStore: ObservableObject {
     }
 
     func configurationArchive() -> OtterConfigurationArchive {
-        ConfigurationTransferService.archive(shares: shares, preferences: preferences)
+        let configured = shares.map { managedShareTemplates[$0.id] ?? $0 }
+        return ConfigurationTransferService.archive(shares: configured, preferences: preferences)
     }
 
     @discardableResult

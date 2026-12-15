@@ -23,6 +23,13 @@ enum MonitorReason {
     }
 }
 
+struct ShareOperationFailure: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+typealias ShareOperationResult = Result<String, ShareOperationFailure>
+
 struct ShareRuntimeState: Equatable {
     var status: ShareStatus = .disconnected
     var failureCount: Int = 0
@@ -63,6 +70,7 @@ final class ShareMonitor: ObservableObject {
     private var lastWakePacketDates: [NetworkShare.ID: Date] = [:]
     private var unexpectedDisconnectRecoveries = Set<NetworkShare.ID>()
     private var activeChecks = Set<NetworkShare.ID>()
+    private var checkWaiters: [NetworkShare.ID: [CheckedContinuation<Void, Never>]] = [:]
     private var pendingChecks: [NetworkShare.ID: (reason: MonitorReason, force: Bool)] = [:]
     private var hasStarted = false
     // Shares whose current evaluation is one the user asked for, or the single
@@ -183,19 +191,31 @@ final class ShareMonitor: ObservableObject {
     // Connects everything now. This is a request, not a reconfiguration: a
     // share's connection mode is the user's choice and mounting on demand
     // never rewrites it.
-    func mountAll() async {
+    @discardableResult
+    func mountAll() async -> [ShareOperationResult] {
         settings.resumeAll(clearSharePauses: true)
-        await evaluateAll(reason: .manual, force: true)
+        var results: [ShareOperationResult] = []
+        for share in settings.shares {
+            guard !settings.isGloballyPaused else {
+                results.append(.failure(.init(message: "\(share.displayName) was skipped because automatic mounting was paused.")))
+                continue
+            }
+            results.append(await mountNow(share))
+        }
+        return results
     }
 
-    func disconnectAll() async {
+    @discardableResult
+    func disconnectAll() async -> [ShareOperationResult] {
         if settings.shares.contains(where: { $0.connectsAutomatically }) {
-            await pauseAll(until: nil, disconnect: true)
-        } else {
-            for share in settings.shares {
-                await disconnect(share, pauseAutomaticMounting: false)
-            }
+            settings.pauseAll(until: nil)
+            schedulePauseResume()
         }
+        var results: [ShareOperationResult] = []
+        for share in settings.shares {
+            results.append(await disconnect(share, pauseAutomaticMounting: false))
+        }
+        return results
     }
 
     /// Shares Otter could bring up by starting a VPN right now: the ones whose
@@ -271,10 +291,39 @@ final class ShareMonitor: ObservableObject {
         }
     }
 
-    func mount(_ share: NetworkShare) async {
-        settings.resumeShare(id: share.id)
-        let updatedShare = settings.share(id: share.id) ?? share
-        await evaluate(updatedShare, reason: .manual, force: true)
+    // Explicit commands need the actual outcome. An ordinary background
+    // evaluation may simply enqueue a follow-up and return immediately.
+    private func waitForCheck(_ id: NetworkShare.ID) async {
+        while activeChecks.contains(id) {
+            await withCheckedContinuation { checkWaiters[id, default: []].append($0) }
+        }
+    }
+
+    @discardableResult
+    func mount(_ share: NetworkShare) async -> ShareOperationResult {
+        if settings.share(id: share.id)?.pauseState.isPaused == true {
+            settings.resumeShare(id: share.id)
+        }
+        return await mountNow(share)
+    }
+
+    private func mountNow(_ share: NetworkShare) async -> ShareOperationResult {
+        let pause = settings.preferences.pauseState
+        await waitForCheck(share.id)
+        guard let current = settings.share(id: share.id), current.urlString == share.urlString,
+              !current.pauseState.isActive(at: now()), settings.preferences.pauseState == pause,
+              !maintenanceRemounts.contains(share.id), !Task.isCancelled else {
+            return .failure(.init(message: "\(share.displayName) could not be mounted because its state changed."))
+        }
+        await evaluate(current, reason: .manual, force: true)
+        guard settings.share(id: share.id)?.urlString == current.urlString else {
+            return .failure(.init(message: "\(share.displayName) is no longer configured at that address."))
+        }
+        let status = status(for: current)
+        guard status == .connected else {
+            return .failure(.init(message: "\(current.displayName): \(status.detail ?? status.label)"))
+        }
+        return .success("\(current.displayName) is connected.")
     }
 
     // Retry a connection without changing the share's long-term keep-mounted
@@ -288,24 +337,38 @@ final class ShareMonitor: ObservableObject {
         await evaluate(updatedShare, reason: .manual, force: true)
     }
 
-    func disconnect(_ share: NetworkShare, pauseAutomaticMounting: Bool = true) async {
-        let currentShare = settings.share(id: share.id) ?? share
+    @discardableResult
+    func disconnect(_ share: NetworkShare, pauseAutomaticMounting: Bool = true) async -> ShareOperationResult {
+        guard let currentShare = settings.share(id: share.id) else {
+            return .failure(.init(message: "\(share.displayName) is no longer configured."))
+        }
         if pauseAutomaticMounting && currentShare.connectsAutomatically {
             settings.pauseShare(id: share.id, until: nil)
         }
 
         cancelRetry(for: share.id)
 
+        await waitForCheck(share.id)
+        guard let target = settings.share(id: share.id), target.urlString == currentShare.urlString,
+              !Task.isCancelled else {
+            return .failure(.init(message: "\(share.displayName) changed before it could be disconnected."))
+        }
         do {
-            try await mountService.unmount(share)
-            let currentShare = settings.share(id: share.id) ?? share
+            try await mountService.unmount(target)
+            guard let currentShare = settings.share(id: share.id), currentShare.urlString == target.urlString else {
+                return .success("\(target.displayName) was disconnected.")
+            }
             if let pauseState = settings.effectivePauseState(for: currentShare, at: now()) {
                 updateStatus(.paused(pauseState.resumeAt), for: share.id)
-            } else {
-                updateStatus(.disconnected, for: share.id)
+                return .success("\(target.displayName) was disconnected and automatic mounting is paused.")
             }
+            updateStatus(.disconnected, for: share.id)
+            return .success("\(target.displayName) was disconnected.")
         } catch {
-            updateFailure(error.localizedDescription, for: share.id)
+            if settings.share(id: share.id)?.urlString == target.urlString {
+                updateFailure(error.localizedDescription, for: share.id)
+            }
+            return .failure(.init(message: "Couldn't disconnect \(target.displayName): \(error.localizedDescription)"))
         }
     }
 
@@ -334,17 +397,10 @@ final class ShareMonitor: ObservableObject {
         return true
     }
 
-    func pauseAll(until resumeAt: Date?, disconnect: Bool = false) async {
+    func pauseAll(until resumeAt: Date?) async {
         settings.pauseAll(until: resumeAt)
         schedulePauseResume()
-
-        if disconnect {
-            for share in settings.shares {
-                await self.disconnect(share, pauseAutomaticMounting: false)
-            }
-        } else {
-            await evaluateAll(reason: .configurationChanged)
-        }
+        await evaluateAll(reason: .configurationChanged)
     }
 
     func resumeAll() async {
@@ -506,8 +562,16 @@ final class ShareMonitor: ObservableObject {
         await evaluate(share, reason: reason, force: force)
     }
 
-    func evaluate(_ share: NetworkShare, reason: MonitorReason, force: Bool = false, diagnosticURL: URL? = nil, isMaintenance: Bool = false) async {
-        guard isMaintenance || !maintenanceRemounts.contains(share.id) else { return }
+    func evaluate(_ requestedShare: NetworkShare, reason: MonitorReason, force: Bool = false, diagnosticURL: URL? = nil, isMaintenance: Bool = false) async {
+        // A previous share may have taken a long time to connect. Refresh the
+        // snapshot before using it, then invalidate it if settings change mid-check.
+        guard let share = settings.share(id: requestedShare.id),
+              isMaintenance || !maintenanceRemounts.contains(share.id) else { return }
+        let globalPause = settings.preferences.pauseState
+        func isCurrent() -> Bool {
+            !Task.isCancelled && settings.share(id: share.id) == share
+                && settings.preferences.pauseState == globalPause
+        }
         // A check for this share is already running; remember the request and
         // re-run once it finishes so events arriving mid-check aren't lost.
         guard !activeChecks.contains(share.id) else {
@@ -543,6 +607,7 @@ final class ShareMonitor: ObservableObject {
         }
         defer {
             activeChecks.remove(share.id)
+            for waiter in checkWaiters.removeValue(forKey: share.id) ?? [] { waiter.resume() }
             isChecking = !activeChecks.isEmpty
             requestedAttempts.remove(share.id)
 
@@ -580,6 +645,7 @@ final class ShareMonitor: ObservableObject {
         await networkService.refreshNetworkDetailsIfStale()
 
         let mountedURL = await mountService.mountedURL(for: share)
+        guard isCurrent() else { return }
         let isMounted = mountedURL != nil
 
         if !force, let pauseState = settings.effectivePauseState(for: share, at: now()) {
@@ -619,6 +685,7 @@ final class ShareMonitor: ObservableObject {
            networkService.isOnline,
            let url = share.url {
             serverWasReachableDirectly = await networkService.canReachServer(for: url)
+            guard isCurrent() else { return }
             if serverWasReachableDirectly {
                 ruleEvaluation = ShareRuleEvaluation(
                     allowsConnection: true,
@@ -673,6 +740,7 @@ final class ShareMonitor: ObservableObject {
                 // connected service is visible before moving on to SMB.
                 for refreshAttempt in 0..<5 {
                     await networkService.refreshNetworkDetailsNow()
+                    guard isCurrent() else { return }
                     ruleEvaluation = rules.evaluate(
                         currentWiFiNetworkName: networkService.currentWiFiNetworkName,
                         isVPNConnected: networkService.isVPNConnected,
@@ -691,6 +759,7 @@ final class ShareMonitor: ObservableObject {
                     throw SystemVPNConnectionError.disconnected(requiredVPNName)
                 }
             } catch {
+                guard isCurrent() else { return }
                 if let vpnError = error as? SystemVPNConnectionError,
                    case .notControllable = vpnError {
                     if isMounted && ruleEvaluation.shouldDisconnectMountedShare {
@@ -756,16 +825,23 @@ final class ShareMonitor: ObservableObject {
         if isMounted {
             if let mountedURL {
                 if reason == .timer && (settings.preferences.recoverUnresponsiveMounts || share.healthCheck.isEnabled) {
-                    let health = await mountHealthService.checkPolicy(
-                        at: mountedURL,
-                        policy: share.healthCheck,
-                        timeout: 3
-                    )
+                    // Recovery needs a responsiveness check even when the share's
+                    // optional checks are disabled. Never enable writes implicitly.
+                    let health: MountHealthResult
+                    if share.healthCheck.isEnabled {
+                        health = await mountHealthService.checkPolicy(at: mountedURL, policy: share.healthCheck, timeout: 3)
+                    } else {
+                        health = await mountHealthService.checkMount(at: mountedURL, timeout: 3)
+                    }
+                    guard isCurrent() else { return }
                     // Timing the health check itself would mostly measure launching
                     // its child process, so the round trip is timed separately.
-                    if health == .healthy, let url = share.url,
-                       let milliseconds = await latencyProbe(url) {
-                        latencyHistory?.record(milliseconds: milliseconds, for: share.id, at: now())
+                    if health == .healthy, let url = share.url {
+                        let milliseconds = await latencyProbe(url)
+                        guard isCurrent() else { return }
+                        if let milliseconds {
+                            latencyHistory?.record(milliseconds: milliseconds, for: share.id, at: now())
+                        }
                     }
                     if health == .unresponsive {
                         eventLog.record(
@@ -774,7 +850,16 @@ final class ShareMonitor: ObservableObject {
                             detail: "The mounted volume stopped responding."
                         )
 
-                        if await mountHealthService.unmountForRecovery(at: mountedURL, timeout: 10) {
+                        guard settings.preferences.recoverUnresponsiveMounts else {
+                            state.status = .failed("The mounted volume is not responding. Automatic recovery is off.")
+                            state.nextRetryDate = nil
+                            cancelRetry(for: share.id)
+                            saveState(state, for: share)
+                            return
+                        }
+                        let recovered = await mountHealthService.unmountForRecovery(at: mountedURL, timeout: 10)
+                        guard isCurrent() else { return }
+                        if recovered {
                             eventLog.record(
                                 .recoveryAttempted,
                                 for: share,
@@ -863,16 +948,9 @@ final class ShareMonitor: ObservableObject {
             && !force
             && state.status != .connected
 
-        if shouldProbeVPNQuietly {
-            state.failureCount = 0
-            state.nextRetryDate = nil
-            state.needsCredentials = false
-            cancelRetry(for: share.id)
-        }
-
-        let shouldAttemptMount = wantsConnectionNow
-
-        guard shouldAttemptMount else {
+        // A quiet reachability probe must still respect a previous mount
+        // failure's retry deadline, particularly after rejected credentials.
+        guard wantsConnectionNow else {
             unexpectedDisconnectRecoveries.remove(share.id)
             // A failure from an attempt Otter was asked to make stays on
             // screen until something that could plausibly fix it happens —
@@ -949,8 +1027,9 @@ final class ShareMonitor: ObservableObject {
             }
         }
 
+        guard isCurrent() else { return }
         guard reachable else {
-            if shouldProbeVPNQuietly {
+            if shouldProbeVPNQuietly && !state.needsCredentials {
                 state.status = .waitingForAccess
                 state.failureCount = 0
                 state.nextRetryDate = nil
@@ -961,7 +1040,9 @@ final class ShareMonitor: ObservableObject {
                 let wakePacketSent: Bool
                 do {
                     wakePacketSent = try await sendWakePacketIfDue(for: share)
+                    guard isCurrent() else { return }
                 } catch {
+                    guard isCurrent() else { return }
                     registerFailure(error.localizedDescription, for: share.id)
                     return
                 }
@@ -1010,7 +1091,9 @@ final class ShareMonitor: ObservableObject {
         }
 
         do {
-            if let mountedURL = try await mountService.mount(share, urlOverride: fallbackURL) {
+            let result = try await mountService.mount(share, urlOverride: fallbackURL)
+            guard isCurrent() else { return }
+            if let mountedURL = result {
                 syncMountPathIfNeeded(mountedURL, for: share)
                 state.status = .connected
                 state.failureCount = 0
@@ -1023,6 +1106,7 @@ final class ShareMonitor: ObservableObject {
                 registerFailure("macOS mounted the share, but Otter could not find the mounted volume.", for: share.id)
             }
         } catch {
+            guard isCurrent() else { return }
             var needsCredentials = false
             if case MountServiceError.authenticationFailed = error {
                 needsCredentials = true
@@ -1057,9 +1141,7 @@ final class ShareMonitor: ObservableObject {
 
         guard normalizedPath(share.mountPath) != normalizedPath(mountedPath) else { return }
 
-        settings.updateShare(id: share.id) { updatedShare in
-            updatedShare.mountPath = mountedPath
-        }
+        settings.recordMountPath(mountedPath, for: share.id)
     }
 
     private func registerFailure(_ message: String, for shareID: NetworkShare.ID, needsCredentials: Bool = false) {
@@ -1251,7 +1333,7 @@ final class ShareMonitor: ObservableObject {
         cancelRetry(for: shareID)
         guard let date else { return }
 
-        let delay = max(date.timeIntervalSinceNow, 0)
+        let delay = max(date.timeIntervalSince(now()), 0)
         retryTasks[shareID] = Task { [weak self] in
             try? await Task.sleep(nanoseconds: nanoseconds(for: delay))
             guard !Task.isCancelled else { return }
@@ -1278,6 +1360,7 @@ final class ShareMonitor: ObservableObject {
 
         Task { @MainActor [weak self] in
             let resolvedAddresses = await NetworkShare.resolveIPAddresses(for: host)
+            guard self?.settings.share(id: share.id)?.host == host else { return }
             self?.settings.recordResolvedIPAddresses(resolvedAddresses, for: share.id)
         }
     }

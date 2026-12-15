@@ -169,14 +169,12 @@ enum OtterIntentBridge {
 
     static func mount(shareID: UUID) async throws -> String {
         let (appModel, share) = try resolve(shareID: shareID)
-        await appModel.monitor.mount(share)
-        return "\(share.displayName) is \(appModel.monitor.status(for: share).label.lowercased())."
+        return try await appModel.monitor.mount(share).get()
     }
 
     static func disconnect(shareID: UUID) async throws -> String {
         let (appModel, share) = try resolve(shareID: shareID)
-        await appModel.monitor.disconnect(share)
-        return "\(share.displayName) was disconnected and automatic mounting is paused."
+        return try await appModel.monitor.disconnect(share).get()
     }
 
     static func pauseAll() async throws -> String {

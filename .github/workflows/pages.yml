@@ -29,6 +29,19 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Validate update feed before deployment
+        env:
+          BASE: ${{ github.event.before }}
+        run: |
+          if [ -n "$BASE" ]; then
+            git show "$BASE:docs/appcast.xml" > "$RUNNER_TEMP/previous.xml"
+            python3 scripts/check-release.py --previous "$RUNNER_TEMP/previous.xml"
+          else
+            python3 scripts/check-release.py
+          fi
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v6

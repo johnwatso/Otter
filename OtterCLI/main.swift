@@ -17,6 +17,13 @@ enum Otterctl {
             return 64
         }
 
+        // Internal child process for MountHealthService. Do not launch or
+        // contact the app when checking a potentially stalled filesystem.
+        if command == "--probe-writable" {
+            guard arguments.count == 2, arguments[1].hasPrefix("/") else { return 64 }
+            return canCreateFile(at: arguments[1]) ? 0 : 1
+        }
+
         if ["help", "--help", "-h"].contains(command) {
             print(usage)
             return 0
@@ -37,13 +44,18 @@ enum Otterctl {
                 return 64
             }
             share = nil
-            outputPath = remaining.first
+            // Resolve relative paths in the caller's working directory.
+            outputPath = remaining.first.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0).standardizedFileURL.path }
         } else {
             guard remaining.count <= 1 else {
                 fputs("otterctl: commands accept one optional share name or UUID\n", stderr)
                 return 64
             }
-            share = remaining.first
+            share = remaining.first?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if share?.isEmpty == true {
+                fputs("otterctl: share name cannot be empty\n", stderr)
+                return 64
+            }
             outputPath = nil
         }
 
@@ -89,6 +101,18 @@ enum Otterctl {
         }
         print(response)
         return 0
+    }
+
+    private static func canCreateFile(at path: String) -> Bool {
+        let directory = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard directory >= 0 else { return false }
+        defer { close(directory) }
+
+        let filename = ".otter-health-" + UUID().uuidString
+        let file = openat(directory, filename, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard file >= 0 else { return false }
+        close(file)
+        return unlinkat(directory, filename, 0) == 0
     }
 
     private static func launchOtterIfAvailable() {

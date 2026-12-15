@@ -96,6 +96,11 @@ OTTERCTL="/Applications/Otter.app/Contents/MacOS/otterctl"
 "$OTTERCTL" export-diagnostics ~/Desktop/otter-diagnostics.txt
 ```
 
+Mount and disconnect commands report each share's result and exit with a
+nonzero status if any operation fails. Omitting the diagnostics path saves a
+timestamped report on the Desktop. Relative paths use the shell's working
+directory.
+
 ## License
 
 Otter is open source under the [MIT License](LICENSE). You're free to use, modify, and redistribute it — just keep the copyright notice, which credits the original app.

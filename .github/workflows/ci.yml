@@ -19,6 +19,15 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Check Sparkle build numbers
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          git show "$BASE:docs/appcast.xml" > "$RUNNER_TEMP/previous.xml"
+          python3 scripts/check-release.py --previous "$RUNNER_TEMP/previous.xml"
 
       - name: Run the test suite
         run: >-
@@ -36,6 +45,10 @@ jobs:
           -project Otter.xcodeproj
           -scheme Otter
           -configuration Release
+          -derivedDataPath "$RUNNER_TEMP/OtterRelease"
           -destination 'generic/platform=macOS'
           ARCHS='arm64 x86_64'
           CODE_SIGNING_ALLOWED=NO
+
+      - name: Check Release bundle and both architectures
+        run: python3 scripts/check-release.py --app "$RUNNER_TEMP/OtterRelease/Build/Products/Release/Otter.app"

@@ -1,10 +1,9 @@
-import Darwin
 import Foundation
 
 // Network volumes can remain registered with macOS while every filesystem
 // access to them blocks. Probe in a disposable child process so a stalled SMB
 // syscall cannot block Otter's process or Swift concurrency executor.
-final class MountHealthService: @unchecked Sendable {
+final class MountHealthService: Sendable {
     func checkMount(at url: URL, timeout: TimeInterval = 3) async -> MountHealthResult {
         let result = await TimedProcess.run(
             executable: URL(fileURLWithPath: "/usr/bin/stat"),
@@ -47,26 +46,27 @@ final class MountHealthService: @unchecked Sendable {
     ) async -> MountHealthResult {
         guard policy.isEnabled else { return .healthy }
 
+        let clock = ContinuousClock()
+        let start = clock.now
         let responsiveness = await checkMount(at: url, timeout: timeout)
-        guard responsiveness == .healthy else { return responsiveness }
+        guard responsiveness == .healthy, policy.requiresWritableVolume else { return responsiveness }
 
-        if policy.requiresWritableVolume, !Self.canCreateFile(in: url) {
-            return .unavailable("The mounted volume is not writable.")
+        // stat may succeed just before the server stalls. Keep all write and
+        // cleanup syscalls in a child with the remainder of the same deadline.
+        guard let helper = Bundle.main.url(forAuxiliaryExecutable: "otterctl") else {
+            return .unavailable("The writable volume check is unavailable.")
         }
-
-        return .healthy
-    }
-
-    private static func canCreateFile(in url: URL) -> Bool {
-        let directory = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-        guard directory >= 0 else { return false }
-        defer { close(directory) }
-
-        let filename = ".otter-health-" + UUID().uuidString
-        let file = openat(directory, filename, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
-        guard file >= 0 else { return false }
-        close(file)
-        return unlinkat(directory, filename, 0) == 0
+        let elapsed = start.duration(to: clock.now).components
+        let remaining = timeout - Double(elapsed.seconds) - Double(elapsed.attoseconds) / 1e18
+        guard remaining > 0 else { return .unresponsive }
+        let result = await TimedProcess.run(
+            executable: helper,
+            arguments: ["--probe-writable", url.path],
+            timeout: remaining
+        )
+        if result.timedOut { return .unresponsive }
+        if let error = result.launchError { return .unavailable(error) }
+        return result.terminationStatus == 0 ? .healthy : .unavailable("The mounted volume is not writable.")
     }
 }
 
@@ -79,6 +79,7 @@ private struct TimedProcessResult: Sendable {
 private enum TimedProcess {
     static func run(executable: URL, arguments: [String], timeout: TimeInterval) async -> TimedProcessResult {
         await withCheckedContinuation { continuation in
+            let deadline = DispatchTime.now() + max(timeout, 0)
             let process = Process()
             process.executableURL = executable
             process.arguments = arguments
@@ -109,7 +110,7 @@ private enum TimedProcess {
                 return
             }
 
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(timeout, 0.1)) {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: deadline) {
                 guard process.isRunning else { return }
                 gate.finish(
                     TimedProcessResult(

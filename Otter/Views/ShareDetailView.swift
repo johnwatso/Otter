@@ -625,6 +625,8 @@ struct StatusLabel: View {
                 .foregroundStyle(status.tint)
         }
         .labelStyle(.titleAndIcon)
+        .fixedSize(horizontal: true, vertical: false)
+        .layoutPriority(1)
     }
 }
 

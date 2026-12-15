@@ -7,11 +7,12 @@ product checks that must be complete before handing a commit to ShipHook.
 ## Automated gate
 
 GitHub Actions must be green for the intended commit. It runs the Debug test
-suite and an unsigned universal Release build. The unsigned build verifies
-that Release-only compiler settings and Debug-only screenshot helpers cannot
-break the artifact ShipHook produces.
+suite and an unsigned universal Release build. CI checks both Otter and
+`otterctl` for Apple silicon and Intel support. CI and Pages also compare
+appcast metadata on pushes. Changing an existing build's version, archive URL,
+size or signature requires a higher build number.
 
-Run the same checks locally with:
+Run the local build and bundle checks from the repository root.
 
 ```sh
 xcodebuild test -project Otter.xcodeproj -scheme Otter \
@@ -19,8 +20,19 @@ xcodebuild test -project Otter.xcodeproj -scheme Otter \
 
 xcodebuild build -project Otter.xcodeproj -scheme Otter \
   -configuration Release -destination 'generic/platform=macOS' \
+  -derivedDataPath build/ReleaseCheck \
   ARCHS='arm64 x86_64' CODE_SIGNING_ALLOWED=NO
+
+app=build/ReleaseCheck/Build/Products/Release/Otter.app
+python3 scripts/check-release.py --app "$app"
 ```
+
+Before handing a new build to ShipHook, choose the intended marketing version
+and set `CURRENT_PROJECT_VERSION` higher than the latest published build.
+Run `python3 scripts/check-release.py --app "$app" --candidate` on the rebuilt
+app. This stricter check rejects an already published number. The script
+checks the metadata and signature format. Verify the signed archive and actual
+update separately during handoff.
 
 ## Manual release matrix
 
@@ -42,6 +54,13 @@ expected behavior.
   are not supported yet.
 - Resilience: exercise sleep/wake, Wi-Fi changes, an unavailable server, a
   manual disconnect, a VPN-only share, and an explicitly paused share.
+- Recovery: with health checks on and recovery off, verify a stalled test
+  volume is reported and remains mounted. Repeat with recovery enabled.
+- Automation: confirm a busy share reports a failed disconnect in Shortcuts
+  and yields a nonzero exit from `otterctl`. Check the default diagnostics
+  destination and a path relative to the calling shell.
+- Onboarding: use Add All with a mix of mounted, unreachable and reachable
+  entries. Skip a picker and verify that later entries still run.
 - Background behavior: enable launch at login, sign out or restart, then
   verify that Otter resumes monitoring without opening a window.
 - Architecture: complete the fresh-install and reconnect checks on both

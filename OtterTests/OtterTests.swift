@@ -1,9 +1,11 @@
 import AppKit
+import Combine
 import SwiftUI
 import XCTest
 @testable import Otter
 
 final class AppIconAssetTests: XCTestCase {
+    @MainActor
     func testAppIconRendersDifferentLightAndDarkAppearances() throws {
         let lightImage = try XCTUnwrap(AdaptiveOtterIcon.image(for: .light))
         let darkImage = try XCTUnwrap(AdaptiveOtterIcon.image(for: .dark))
@@ -890,6 +892,196 @@ final class RetryBackoffTests: XCTestCase {
     }
 }
 
+final class ShareMonitorRegressionTests: XCTestCase {
+    @MainActor
+    private func makeMonitor(
+        _ name: String,
+        mount: StubMountService,
+        health: StubMountHealthService = StubMountHealthService(),
+        network: StubNetworkReachability,
+        managed: Bool = false,
+        vpn: Bool = false
+    ) throws -> (ShareMonitor, SettingsStore, NetworkShare) {
+        let suite = "OtterTests.ShareMonitorRegression.\(name)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        let share = NetworkShare(
+            displayName: "Media",
+            urlString: "smb://192.0.2.1/Media",
+            mountPath: "/Volumes/Media",
+            connectionMode: vpn ? .adaptive : .keepConnected,
+            rules: vpn ? ShareRules(vpnRuleEnabled: true, vpnName: "Work VPN", connectVPNAutomatically: false) : ShareRules()
+        )
+        if managed {
+            let payload = ManagedConfigurationPayload(
+                formatVersion: ManagedConfigurationPayload.currentFormatVersion,
+                shares: [PortableShareConfiguration(share: share)],
+                monitoring: nil
+            )
+            defaults.set(try JSONEncoder().encode(payload), forKey: ManagedConfigurationService.defaultsKey)
+        }
+        let settings = SettingsStore(defaults: defaults, credentialStore: RecordingCredentialStore())
+        if !managed { settings.addShare(share) }
+        let monitor = ShareMonitor(
+            settings: settings,
+            mountService: mount,
+            mountHealthService: health,
+            wakeOnLANService: StubWakeOnLANService(),
+            vpnConnectionService: StubVPNConnectionService(),
+            networkService: network,
+            notificationService: RecordingNotificationService(),
+            eventLog: ShareEventLog(defaults: defaults),
+            defaults: defaults
+        )
+        return (monitor, settings, try XCTUnwrap(settings.share(id: share.id)))
+    }
+
+    @MainActor
+    func testHealthChecksDoNotAuthorizeAutomaticUnmount() async throws {
+        let health = StubMountHealthService(result: .unresponsive, recoveryResult: true)
+        let (monitor, settings, share) = try makeMonitor(
+            "Recovery",
+            mount: StubMountService(mountedURL: URL(fileURLWithPath: "/Volumes/Media", isDirectory: true)),
+            health: health,
+            network: StubNetworkReachability(isOnline: true, isReachable: true)
+        )
+        settings.updatePreferences { $0.recoverUnresponsiveMounts = false }
+        XCTAssertTrue(share.healthCheck.isEnabled)
+        await monitor.evaluate(share, reason: .timer)
+        let calls = await health.recoveryCallCount
+        XCTAssertEqual(calls, 0)
+    }
+
+    @MainActor
+    func testManagedMountPathMismatchConverges() async throws {
+        let (monitor, settings, share) = try makeMonitor(
+            "Managed",
+            mount: StubMountService(mountedURL: URL(fileURLWithPath: "/Volumes/Media-1", isDirectory: true)),
+            network: StubNetworkReachability(isOnline: true, isReachable: true),
+            managed: true
+        )
+        XCTAssertTrue(settings.isManagedShare(id: share.id))
+        var changes = 0
+        let observer = settings.$shares.dropFirst().sink { _ in changes += 1 }
+        defer { observer.cancel() }
+        // Simulate the settings observer with a fixed bound to avoid an endless loop.
+        for _ in 0..<5 {
+            let current = try XCTUnwrap(settings.share(id: share.id))
+            await monitor.evaluate(current, reason: .configurationChanged)
+        }
+        XCTAssertLessThanOrEqual(changes, 1)
+        XCTAssertEqual(settings.share(id: share.id)?.mountPath, "/Volumes/Media-1")
+        settings.pauseShare(id: share.id, until: nil)
+        XCTAssertEqual(settings.share(id: share.id)?.mountPath, "/Volumes/Media-1")
+        XCTAssertEqual(settings.configurationArchive().shares.first?.mountPath, "/Volumes/Media")
+    }
+
+    @MainActor
+    func testRecoveryWithOptionalChecksDisabledStillProbesResponsiveness() async throws {
+        let health = StubMountHealthService(result: .unresponsive, recoveryResult: true)
+        let (monitor, settings, share) = try makeMonitor(
+            "RecoveryOnly",
+            mount: StubMountService(mountedURL: URL(fileURLWithPath: "/Volumes/Media", isDirectory: true)),
+            health: health,
+            network: StubNetworkReachability(isOnline: true, isReachable: true)
+        )
+        settings.updatePreferences { $0.recoverUnresponsiveMounts = true }
+        settings.updateShare(id: share.id) { $0.healthCheck.isEnabled = false }
+        await monitor.evaluate(share, reason: .timer)
+        let calls = await health.recoveryCallCount
+        XCTAssertEqual(calls, 1)
+    }
+
+    @MainActor
+    func testPauseDuringReachabilityPreventsMount() async throws {
+        let network = StubNetworkReachability(isOnline: true, isReachable: true)
+        let mount = StubMountService()
+        let (monitor, settings, share) = try makeMonitor("Pause", mount: mount, network: network)
+        network.onReachabilityCheck = { settings.pauseShare(id: share.id, until: nil) }
+        await monitor.evaluate(share, reason: .timer)
+        let calls = await mount.mountCallCount
+        XCTAssertEqual(calls, 0)
+    }
+
+    @MainActor
+    func testAutomationReportsFailedDisconnectAndPartialBatch() async throws {
+        let (monitor, _, share) = try makeMonitor(
+            "Disconnect",
+            mount: StubMountService(unmountError: .netFSFailed(EBUSY)),
+            network: StubNetworkReachability(isOnline: true, isReachable: true)
+        )
+        let result = await monitor.disconnect(share)
+        XCTAssertThrowsError(try result.get())
+        let response = OtterCommandService.operationResponse([.success("Backup disconnected."), result])
+        XCTAssertTrue(response.hasPrefix("error: "))
+        XCTAssertTrue(response.contains("Backup disconnected."))
+        XCTAssertTrue(response.contains("Couldn't disconnect Media"))
+    }
+
+    @MainActor
+    func testManualDisconnectDoesNotClaimAPause() async throws {
+        let (monitor, settings, share) = try makeMonitor(
+            "ManualDisconnect",
+            mount: StubMountService(),
+            network: StubNetworkReachability(isOnline: true, isReachable: true)
+        )
+        settings.updateShare(id: share.id) { $0.connectionMode = .manual }
+        let results = await monitor.disconnectAll()
+        XCTAssertEqual(OtterCommandService.operationResponse(results), "Media was disconnected.")
+        XCTAssertFalse(settings.isGloballyPaused)
+    }
+
+    @MainActor
+    func testAutomationRejectsUnreachableMount() async throws {
+        let (monitor, _, share) = try makeMonitor(
+            "Unavailable",
+            mount: StubMountService(),
+            network: StubNetworkReachability(isOnline: true, isReachable: false)
+        )
+        let result = await monitor.mount(share)
+        XCTAssertThrowsError(try result.get())
+        XCTAssertTrue(OtterCommandService.operationResponse([result]).hasPrefix("error: "))
+    }
+
+    @MainActor
+    func testDiagnosticExportUsesDefaultForMissingOrEmptyPath() {
+        for path: String? in [nil, ""] {
+            let url = OtterCommandService.diagnosticDestination(path)
+            XCTAssertEqual(url.deletingLastPathComponent(), SupportDiagnosticsExporter.defaultFileURL().deletingLastPathComponent())
+            XCTAssertTrue(url.lastPathComponent.hasPrefix("Otter-diagnostics-"))
+        }
+        XCTAssertEqual(OtterCommandService.diagnosticDestination("/tmp/report.txt").path, "/tmp/report.txt")
+    }
+
+    @MainActor
+    func testRemovingShareDuringReachabilityProbePreventsMount() async throws {
+        let network = StubNetworkReachability(isOnline: true, isReachable: true)
+        let mount = StubMountService(mountResult: URL(fileURLWithPath: "/Volumes/Media", isDirectory: true))
+        let (monitor, settings, share) = try makeMonitor("Removal", mount: mount, network: network)
+        network.onReachabilityCheck = { settings.removeShare(id: share.id) }
+        await monitor.evaluate(share, reason: .timer)
+        XCTAssertNil(settings.share(id: share.id))
+        let calls = await mount.mountCallCount
+        XCTAssertEqual(calls, 0)
+    }
+
+    @MainActor
+    func testUnidentifiedTunnelRespectsAuthenticationBackoff() async throws {
+        let mount = StubMountService(mountError: .authenticationFailed)
+        let (monitor, _, share) = try makeMonitor(
+            "Backoff",
+            mount: mount,
+            network: StubNetworkReachability(isOnline: true, isReachable: true, isVPNConnected: true, activeVPNNames: []),
+            vpn: true
+        )
+        // All checks occur within the first backoff interval.
+        for _ in 0..<8 { await monitor.evaluate(share, reason: .timer) }
+        let calls = await mount.mountCallCount
+        XCTAssertTrue(monitor.runtimeState(for: share).needsCredentials)
+        XCTAssertEqual(calls, 1)
+    }
+}
+
 final class ShareMonitorRetryTests: XCTestCase {
     @MainActor
     func testPausedShareDoesNotReachOrMountAutomatically() async {
@@ -1639,6 +1831,20 @@ final class MountHealthServiceTests: XCTestCase {
         )
 
         XCTAssertFalse(recovered)
+    }
+
+    func testExpiredWritableCheckReturnsWithoutCreatingFiles() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("OtterHealthDeadline-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let result = await MountHealthService().checkPolicy(
+            at: directory,
+            policy: ShareHealthCheckConfiguration(requiresWritableVolume: true),
+            timeout: 0
+        )
+        XCTAssertEqual(result, .unresponsive)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
     }
 
     func testWritablePolicyChecksEffectiveDirectoryAccessAndCleansItsProbe() async throws {
@@ -2896,16 +3102,22 @@ private actor StubMountService: MountServicing {
     private(set) var mountURLOverrides: [URL?] = []
     private let mountedURLValue: URL?
     private let mountResult: URL?
+    private let mountError: MountServiceError?
+    private let unmountError: MountServiceError?
     private let mountedURLReadsBeforeMissing: Int?
     private var mountedURLReadCount = 0
 
     init(
         mountedURL: URL? = nil,
         mountResult: URL? = nil,
+        mountError: MountServiceError? = nil,
+        unmountError: MountServiceError? = nil,
         mountedURLReadsBeforeMissing: Int? = nil
     ) {
         self.mountedURLValue = mountedURL
         self.mountResult = mountResult
+        self.mountError = mountError
+        self.unmountError = unmountError
         self.mountedURLReadsBeforeMissing = mountedURLReadsBeforeMissing
     }
 
@@ -2921,6 +3133,7 @@ private actor StubMountService: MountServicing {
     func mount(_ share: NetworkShare, urlOverride: URL?) async throws -> URL? {
         mountCallCount += 1
         mountURLOverrides.append(urlOverride)
+        if let mountError { throw mountError }
         return mountResult
     }
 
@@ -2928,6 +3141,7 @@ private actor StubMountService: MountServicing {
 
     func unmount(_ share: NetworkShare) async throws {
         unmountCallCount += 1
+        if let unmountError { throw unmountError }
     }
 }
 
@@ -2981,6 +3195,7 @@ private final class StubNetworkReachability: NetworkReachabilityProviding {
     private(set) var hasUnidentifiedTunnel: Bool
     var onPathChange: (() -> Void)?
     let isReachable: Bool
+    var onReachabilityCheck: (() -> Void)?
     private(set) var canReachCallCount = 0
     private(set) var reachedHosts: [String] = []
     private let reachableHosts: Set<String>?
@@ -3014,6 +3229,7 @@ private final class StubNetworkReachability: NetworkReachabilityProviding {
 
     func canReachServer(for url: URL, timeout: TimeInterval) async -> Bool {
         canReachCallCount += 1
+        onReachabilityCheck?()
         let host = url.host(percentEncoded: false) ?? ""
         reachedHosts.append(host)
         if isVPNConnected, let isReachableAfterVPNConnection {
@@ -5457,8 +5673,30 @@ final class ShareLatencyHistoryTests: XCTestCase {
 
 
 final class OnboardingFlowTests: XCTestCase {
-    func testProgressDotsStayOnLastStageForSuccess() {
-        XCTAssertEqual(OnboardingStep.allCases.map(\.progressIndex), [0, 1, 2, 2])
+    @MainActor
+    func testAddAllContinuesAfterFailuresAndSkippedPickers() async throws {
+        let saved = try ["Offline", "Skipped", "Media", "Backup"].map { try XCTUnwrap(SavedSMBShare(host: $0)) }
+        let summary = await OnboardingImport.run(mounted: [], saved: saved) { entry in
+            switch entry.host {
+            case "Offline": throw MountServiceError.serverUnreachable
+            case "Skipped": return []
+            default:
+                return [MountedShareSuggestion(displayName: entry.host, urlString: "smb://server/\(entry.host)",
+                                               mountPath: "/Volumes/\(entry.host)")]
+            }
+        } adopt: { entry in
+            entry.displayName == "Media" ? .failure(.init(message: "Unavailable")) : .success("Connected")
+        }
+
+        XCTAssertEqual(summary.added, 2)
+        XCTAssertEqual(summary.disconnected, ["Media"])
+        XCTAssertEqual(summary.skipped, ["Skipped"])
+        XCTAssertTrue(summary.message.contains("Offline"))
+        XCTAssertTrue(summary.message.contains("2 shares added"))
+    }
+
+    func testProgressDotsMatchOnboardingSteps() {
+        XCTAssertEqual(OnboardingStep.allCases.map(\.progressIndex), [0, 1, 2])
     }
 
     func testAddressParsingAcceptsCommonSMBForms() throws {
@@ -5496,15 +5734,7 @@ final class OnboardingFlowTests: XCTestCase {
 @MainActor
 final class OnboardingRenderTests: XCTestCase {
     private let size = NSSize(width: 560, height: 500)
-    private var windows: [NSWindow] = []
-
-    override func tearDown() {
-        windows.forEach { $0.close() }
-        windows.removeAll()
-        super.tearDown()
-    }
-
-    private func render(_ step: OnboardingStep, dark: Bool = false) -> (view: NSView, bitmap: NSBitmapImageRep) {
+    private func render(_ step: OnboardingStep, dark: Bool = false) -> NSBitmapImageRep {
         let appModel = AppModel(isRunningTests: true)
         let root = OnboardingView(initialStep: step)
             .environmentObject(appModel)
@@ -5522,7 +5752,7 @@ final class OnboardingRenderTests: XCTestCase {
         window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         window.contentView = host
         window.isReleasedWhenClosed = false
-        windows.append(window)
+        defer { window.close() }
         window.orderFrontRegardless()
         // Let SwiftUI settle its first update before drawing.
         RunLoop.current.run(until: Date().addingTimeInterval(0.4))
@@ -5531,7 +5761,7 @@ final class OnboardingRenderTests: XCTestCase {
 
         let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
         host.cacheDisplay(in: host.bounds, to: bitmap)
-        return (host, bitmap)
+        return bitmap
     }
 
     private func isBlank(_ bitmap: NSBitmapImageRep) -> Bool {
@@ -5547,14 +5777,14 @@ final class OnboardingRenderTests: XCTestCase {
     func testEveryStepRendersContentInLightAndDark() {
         for step in OnboardingStep.allCases {
             for dark in [false, true] {
-                XCTAssertFalse(isBlank(render(step, dark: dark).bitmap), "\(step) dark=\(dark) rendered blank")
+                XCTAssertFalse(isBlank(render(step, dark: dark)), "\(step) dark=\(dark) rendered blank")
             }
         }
     }
 
     func testBackgroundFollowsAppearance() throws {
-        let light = try XCTUnwrap(render(.welcome, dark: false).bitmap.colorAt(x: 4, y: 4)?.usingColorSpace(.deviceRGB))
-        let dark = try XCTUnwrap(render(.welcome, dark: true).bitmap.colorAt(x: 4, y: 4)?.usingColorSpace(.deviceRGB))
+        let light = try XCTUnwrap(render(.welcome, dark: false).colorAt(x: 4, y: 4)?.usingColorSpace(.deviceRGB))
+        let dark = try XCTUnwrap(render(.welcome, dark: true).colorAt(x: 4, y: 4)?.usingColorSpace(.deviceRGB))
         XCTAssertGreaterThan(light.brightnessComponent, 0.8)
         XCTAssertLessThan(dark.brightnessComponent, 0.3)
     }

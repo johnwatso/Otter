@@ -276,7 +276,7 @@ final class ShareDeduplicationService: ObservableObject {
 
         guard !unmountedPaths.isEmpty else { return }
 
-        settings.updateShare(id: share.id) { $0.mountPath = preferred.mountPath }
+        settings.recordMountPath(preferred.mountPath, for: share.id)
         record(
             ResolvedConnectionDuplicate(
                 shareID: share.id,

@@ -54,7 +54,6 @@ final class OtterCommandService {
 
         guard inFlightRequestIDs.insert(requestID).inserted else { return }
 
-
         Task { @MainActor in
             let response = await execute(command: command, shareName: shareName, outputPath: outputPath)
             inFlightRequestIDs.remove(requestID)
@@ -68,6 +67,7 @@ final class OtterCommandService {
 
     private func execute(command: String, shareName: String?, outputPath: String?) async -> String {
         let shares: [NetworkShare]
+        let shareName = shareName?.trimmingCharacters(in: .whitespacesAndNewlines)
         switch matchingShares(named: shareName) {
         case let .matches(matches):
             shares = matches
@@ -78,24 +78,19 @@ final class OtterCommandService {
         switch command {
         case "status":
             return statusText(for: shares)
-        case "mount":
-            if shareName == nil || shareName?.isEmpty == true {
-                await appModel.monitor.mountAll()
-                return "Mounting all shares."
+        case "mount", "disconnect":
+            let results: [ShareOperationResult]
+            if let shareName, !shareName.isEmpty, let share = shares.first {
+                let result = command == "mount"
+                    ? await appModel.monitor.mount(share)
+                    : await appModel.monitor.disconnect(share)
+                results = [result]
+            } else {
+                results = command == "mount"
+                    ? await appModel.monitor.mountAll()
+                    : await appModel.monitor.disconnectAll()
             }
-            for share in shares {
-                await appModel.monitor.mount(share)
-            }
-            return "Mounting \(shares.map(\.displayName).joined(separator: ", "))."
-        case "disconnect":
-            if shareName == nil || shareName?.isEmpty == true {
-                await appModel.monitor.disconnectAll()
-                return "Disconnected and paused all shares."
-            }
-            for share in shares {
-                await appModel.monitor.disconnect(share)
-            }
-            return "Disconnected and paused \(shares.map(\.displayName).joined(separator: ", "))."
+            return Self.operationResponse(results)
         case "pause":
             if shareName == nil || shareName?.isEmpty == true {
                 await appModel.monitor.pauseAll(until: nil)
@@ -121,8 +116,22 @@ final class OtterCommandService {
         }
     }
 
+    static func operationResponse(_ results: [ShareOperationResult]) -> String {
+        guard !results.isEmpty else { return "error: No shares configured." }
+        var failed = false
+        let lines = results.map { result in
+            switch result {
+            case let .success(message): return message
+            case let .failure(error):
+                failed = true
+                return error.message
+            }
+        }
+        return (failed ? "error: " : "") + lines.joined(separator: "\n")
+    }
+
     private func matchingShares(named name: String?) -> ShareSelection {
-        guard let name = name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else {
+        guard let name, !name.isEmpty else {
             return .matches(appModel.settings.shares)
         }
 
@@ -150,10 +159,13 @@ final class OtterCommandService {
         .joined(separator: "\n")
     }
 
+    static func diagnosticDestination(_ path: String?) -> URL {
+        guard let path, !path.isEmpty else { return SupportDiagnosticsExporter.defaultFileURL() }
+        return URL(fileURLWithPath: path).standardizedFileURL
+    }
+
     private func exportDiagnostics(to outputPath: String?) -> String {
-        let url = outputPath
-            .map { URL(fileURLWithPath: $0).standardizedFileURL }
-            ?? SupportDiagnosticsExporter.defaultFileURL()
+        let url = Self.diagnosticDestination(outputPath)
 
         do {
             let data = SupportDiagnosticsExporter.makeData(
