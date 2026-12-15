@@ -4,11 +4,11 @@
         <title>Otter</title>
         <item>
             <title>1.0.1</title>
-            <pubDate>Wed, 02 Dec 2026 07:45:28 +1300</pubDate>
-            <sparkle:version>2026102001</sparkle:version>
+            <pubDate>Wed, 16 Dec 2026 05:21:50 +1300</pubDate>
+            <sparkle:version>2026121501</sparkle:version>
             <sparkle:shortVersionString>1.0.1</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/johnwatso/Otter/releases/download/v1.0.1/Otter-1.0.1.zip" length="10406981" type="application/octet-stream" sparkle:edSignature="qID5Fp/RMv9utU0zjUu9hFseMYyK7JvB5TxFf02j1eD4tDzdABFNewi0ui6hjAa6sNh+BFQm318QEZylHXIXBg=="/>
+            <enclosure url="https://github.com/johnwatso/Otter/releases/download/v1.0.1/Otter-1.0.1.zip" length="10488320" type="application/octet-stream" sparkle:edSignature="l6OKZ+g2lsfsXOZNfRv7lX8qjCQtMHHBGz3ewzIOYEhXo6+EEAv88jxjeNV6CuNc9Hlo3YvVCD4bsgumXL0FBw=="/>
         </item>
     </channel>
 </rss>
