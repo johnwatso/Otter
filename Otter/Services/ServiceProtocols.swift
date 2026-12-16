@@ -1,9 +1,26 @@
 import Foundation
 
+enum MountOverrideTrust: Equatable, Sendable {
+    case none
+    case sessionVerifiedAddress
+    case userApprovedDiagnostic
+}
+
 protocol MountServicing: Sendable {
     func mountedURL(for share: NetworkShare) async -> URL?
-    func mount(_ share: NetworkShare, urlOverride: URL?) async throws -> URL?
+    func mountedServerIPAddresses(for share: NetworkShare) async -> [String]
+    func mount(
+        _ share: NetworkShare,
+        urlOverride: URL?,
+        overrideTrust: MountOverrideTrust
+    ) async throws -> URL?
     func unmount(_ share: NetworkShare) async throws
+}
+
+extension MountServicing {
+    func mount(_ share: NetworkShare) async throws -> URL? {
+        try await mount(share, urlOverride: nil, overrideTrust: .none)
+    }
 }
 
 protocol WakeOnLANServicing: Sendable {

@@ -32,15 +32,42 @@ final class SettingsStore: ObservableObject {
 
     init(
         defaults: UserDefaults = .standard,
-        credentialStore: any CredentialStoring = KeychainCredentialStore()
+        credentialStore: any CredentialStoring = KeychainCredentialStore(),
+        managedConfigurationProvider: (any ManagedConfigurationProviding)? = nil
     ) {
         self.defaults = defaults
         self.credentialStore = credentialStore
-        let loadedShares = Self.load([NetworkShare].self, from: defaults, key: Keys.shares) ?? []
+        var loadedShares = Self.load([NetworkShare].self, from: defaults, key: Keys.shares) ?? []
+        let verifiedFallbackHosts = Set(
+            loadedShares
+                .filter(\.cachedIPAddressesAreSessionVerified)
+                .flatMap(\.cachedIPAddresses)
+                .map { $0.lowercased() }
+        )
+        let unverifiedFallbackHosts = Set(
+            loadedShares
+                .filter { !$0.cachedIPAddressesAreSessionVerified }
+                .flatMap(\.cachedIPAddresses)
+        )
+        let discardedUnverifiedFallbacks = !unverifiedFallbackHosts.isEmpty
+        if discardedUnverifiedFallbacks {
+            for index in loadedShares.indices where !loadedShares[index].cachedIPAddressesAreSessionVerified {
+                loadedShares[index].cachedIPAddresses = []
+                loadedShares[index].ipAddressChangeObservations = []
+            }
+            for host in unverifiedFallbackHosts where !verifiedFallbackHosts.contains(host.lowercased()) {
+                credentialStore.removeFallbackCredentials(for: host)
+            }
+        }
         let previouslyManagedShareIDs = Set(
             (defaults.stringArray(forKey: Keys.managedShareIDs) ?? []).compactMap(UUID.init(uuidString:))
         )
-        let managedConfiguration = ManagedConfigurationService.load(from: defaults)
+        let managedConfiguration: ManagedConfigurationPayload?
+        if let managedConfigurationProvider {
+            managedConfiguration = managedConfigurationProvider.load()
+        } else {
+            managedConfiguration = ManagedConfigurationService(preferences: defaults).load()
+        }
         let configuredManagedShares = managedConfiguration?.shares.map { $0.makeNetworkShare() } ?? []
         let managedTemplates = Dictionary(uniqueKeysWithValues: configuredManagedShares.map { ($0.id, $0) })
         self.managedShareTemplates = managedTemplates
@@ -82,6 +109,9 @@ final class SettingsStore: ObservableObject {
         }
         self.preferences = loadedPreferences
         defaults.set(managedShareIDs.map(\.uuidString), forKey: Keys.managedShareIDs)
+        if discardedUnverifiedFallbacks {
+            saveShares()
+        }
     }
 
     func share(id: NetworkShare.ID) -> NetworkShare? {
@@ -114,16 +144,16 @@ final class SettingsStore: ObservableObject {
     }
 
     @discardableResult
-    func recordResolvedIPAddress(
+    func recordSessionVerifiedIPAddress(
         _ address: String,
         for shareID: NetworkShare.ID,
         observedAt date: Date = Date()
     ) -> CachedIPAddressUpdate {
-        recordResolvedIPAddresses([address], for: shareID, observedAt: date)
+        recordSessionVerifiedIPAddresses([address], for: shareID, observedAt: date)
     }
 
     @discardableResult
-    func recordResolvedIPAddresses(
+    func recordSessionVerifiedIPAddresses(
         _ addresses: [String],
         for shareID: NetworkShare.ID,
         observedAt date: Date = Date()
@@ -137,12 +167,14 @@ final class SettingsStore: ObservableObject {
 
         let previousCachedIPAddresses = Set(shares[index].cachedIPAddresses)
         var updatedShare = shares[index]
-        let result = updatedShare.recordResolvedIPAddresses(validAddresses, observedAt: date)
+        let result = updatedShare.recordSessionVerifiedIPAddresses(validAddresses, observedAt: date)
 
         if result != .ignored,
-           updatedShare.cachedIPAddresses != shares[index].cachedIPAddresses {
-            // Learned addresses are runtime observations, not user edits, so do
-            // not change the configuration's updatedAt timestamp.
+           (updatedShare.cachedIPAddresses != shares[index].cachedIPAddresses
+            || updatedShare.cachedIPAddressesAreSessionVerified
+                != shares[index].cachedIPAddressesAreSessionVerified) {
+            // Session endpoints are runtime observations, not user edits, so
+            // do not change the configuration's updatedAt timestamp.
             shares[index] = updatedShare
             removeFallbackCredentialsIfUnused(
                 previousCachedIPAddresses,
@@ -176,7 +208,11 @@ final class SettingsStore: ObservableObject {
         var updated = share
         if !Self.hostsMatch(shares[index].host, updated.host) {
             updated.cachedIPAddresses = []
+            updated.cachedIPAddressesAreSessionVerified = false
             updated.ipAddressChangeObservations = []
+        } else {
+            updated.cachedIPAddressesAreSessionVerified = shares[index].cachedIPAddressesAreSessionVerified
+                && Set(updated.cachedIPAddresses) == Set(shares[index].cachedIPAddresses)
         }
         updated.updatedAt = Date()
         shares[index] = updated
@@ -191,6 +227,7 @@ final class SettingsStore: ObservableObject {
         update(&share)
         if !Self.hostsMatch(previousHost, share.host) {
             share.cachedIPAddresses = []
+            share.cachedIPAddressesAreSessionVerified = false
             share.ipAddressChangeObservations = []
         }
         share.updatedAt = Date()
@@ -378,6 +415,7 @@ final class SettingsStore: ObservableObject {
                     guard !isManagedShare(id: existing.id) else { continue }
                     var replacement = configuration.makeNetworkShare(id: existing.id)
                     replacement.cachedIPAddresses = existing.cachedIPAddresses
+                    replacement.cachedIPAddressesAreSessionVerified = existing.cachedIPAddressesAreSessionVerified
                     replacement.ipAddressChangeObservations = existing.ipAddressChangeObservations
                     replacement.pauseState = existing.pauseState
                     replacement.createdAt = existing.createdAt
@@ -466,6 +504,7 @@ final class SettingsStore: ObservableObject {
         var result = managed
         result.pauseState = runtime.pauseState
         result.cachedIPAddresses = runtime.cachedIPAddresses
+        result.cachedIPAddressesAreSessionVerified = runtime.cachedIPAddressesAreSessionVerified
         result.ipAddressChangeObservations = runtime.ipAddressChangeObservations
         result.createdAt = runtime.createdAt
         result.updatedAt = runtime.updatedAt
@@ -519,7 +558,7 @@ final class SettingsStore: ObservableObject {
     ) {
         for previousHost in previousHosts where !newHosts.contains(previousHost) {
             guard !shares.contains(where: { share in
-                share.cachedIPAddresses.contains {
+                share.orderedSessionVerifiedIPAddresses.contains {
                     $0.localizedCaseInsensitiveCompare(previousHost) == .orderedSame
                 }
             }) else { continue }

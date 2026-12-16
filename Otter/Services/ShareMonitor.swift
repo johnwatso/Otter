@@ -901,7 +901,7 @@ final class ShareMonitor: ObservableObject {
             saveState(state, for: share)
             unexpectedDisconnectRecoveries.remove(share.id)
             cancelRetry(for: share.id)
-            resolveAndCacheIPAddress(for: share)
+            cacheMountedServerIPAddresses(for: share)
             return
         }
 
@@ -1011,10 +1011,11 @@ final class ShareMonitor: ObservableObject {
             reachable = await networkService.canReachServer(for: url)
         }
         var fallbackURL: URL? = diagnosticURL
+        var fallbackTrust: MountOverrideTrust = diagnosticURL == nil ? .none : .userApprovedDiagnostic
 
         if !reachable, diagnosticURL == nil, networkService.isVPNConnected {
             if let host = url.host(percentEncoded: false), !NetworkShare.isIPAddress(host) {
-                for cachedIP in share.orderedCachedIPAddresses {
+                for cachedIP in share.orderedSessionVerifiedIPAddresses {
                     guard !reachable else { break }
                     var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
                     components?.host = NetworkShare.urlComponentsHost(forIPAddress: cachedIP)
@@ -1022,6 +1023,7 @@ final class ShareMonitor: ObservableObject {
                        await networkService.canReachServer(for: resolvedURL) {
                         reachable = true
                         fallbackURL = resolvedURL
+                        fallbackTrust = .sessionVerifiedAddress
                     }
                 }
             }
@@ -1091,7 +1093,11 @@ final class ShareMonitor: ObservableObject {
         }
 
         do {
-            let result = try await mountService.mount(share, urlOverride: fallbackURL)
+            let result = try await mountService.mount(
+                share,
+                urlOverride: fallbackURL,
+                overrideTrust: fallbackTrust
+            )
             guard isCurrent() else { return }
             if let mountedURL = result {
                 syncMountPathIfNeeded(mountedURL, for: share)
@@ -1101,7 +1107,7 @@ final class ShareMonitor: ObservableObject {
                 saveState(state, for: share)
                 unexpectedDisconnectRecoveries.remove(share.id)
                 cancelRetry(for: share.id)
-                resolveAndCacheIPAddress(for: share)
+                cacheMountedServerIPAddresses(for: share)
             } else {
                 registerFailure("macOS mounted the share, but Otter could not find the mounted volume.", for: share.id)
             }
@@ -1354,14 +1360,15 @@ final class ShareMonitor: ObservableObject {
         retryTasks[shareID] = nil
     }
 
-    private func resolveAndCacheIPAddress(for share: NetworkShare) {
+    private func cacheMountedServerIPAddresses(for share: NetworkShare) {
         guard let host = share.host, !NetworkShare.isIPAddress(host) else { return }
         guard !networkService.isVPNConnected else { return }
 
         Task { @MainActor [weak self] in
-            let resolvedAddresses = await NetworkShare.resolveIPAddresses(for: host)
-            guard self?.settings.share(id: share.id)?.host == host else { return }
-            self?.settings.recordResolvedIPAddresses(resolvedAddresses, for: share.id)
+            guard let self else { return }
+            let sessionAddresses = await self.mountService.mountedServerIPAddresses(for: share)
+            guard self.settings.share(id: share.id)?.host == host else { return }
+            self.settings.recordSessionVerifiedIPAddresses(sessionAddresses, for: share.id)
         }
     }
 

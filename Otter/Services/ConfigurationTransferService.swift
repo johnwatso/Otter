@@ -125,20 +125,44 @@ struct ManagedConfigurationPayload: Codable, Equatable {
     let monitoring: PortableMonitoringConfiguration?
 }
 
-enum ManagedConfigurationService {
-    static let defaultsKey = "ManagedConfiguration"
+protocol ManagedConfigurationProviding {
+    func load() -> ManagedConfigurationPayload?
+}
 
-    static func load(from defaults: UserDefaults) -> ManagedConfigurationPayload? {
-        let directValue = defaults.object(forKey: defaultsKey)
-        let managedPreferencesValue = defaults
-            .dictionary(forKey: "com.apple.configuration.managed")?[defaultsKey]
+protocol ManagedPreferencesReading {
+    func object(forKey defaultName: String) -> Any?
+    func dictionary(forKey defaultName: String) -> [String: Any]?
+    func objectIsForced(forKey key: String) -> Bool
+}
+
+extension UserDefaults: ManagedPreferencesReading {}
+
+struct ManagedConfigurationService: ManagedConfigurationProviding {
+    static let defaultsKey = "ManagedConfiguration"
+    static let managedPreferencesKey = "com.apple.configuration.managed"
+
+    private let preferences: any ManagedPreferencesReading
+
+    init(preferences: any ManagedPreferencesReading) {
+        self.preferences = preferences
+    }
+
+    func load() -> ManagedConfigurationPayload? {
+        // Dictionary shape does not establish administrator provenance. Only
+        // forced preferences may become read-only configuration in the app.
+        let directValue = preferences.objectIsForced(forKey: Self.defaultsKey)
+            ? preferences.object(forKey: Self.defaultsKey)
+            : nil
+        let managedPreferencesValue = preferences.objectIsForced(forKey: Self.managedPreferencesKey)
+            ? preferences.dictionary(forKey: Self.managedPreferencesKey)?[Self.defaultsKey]
+            : nil
         guard let value = directValue ?? managedPreferencesValue,
-              let data = data(from: value)
+              let data = Self.data(from: value)
         else { return nil }
 
         guard let payload = try? JSONDecoder().decode(ManagedConfigurationPayload.self, from: data),
               (1...ManagedConfigurationPayload.currentFormatVersion).contains(payload.formatVersion),
-              payload.shares.allSatisfy(isValidManagedShare),
+              payload.shares.allSatisfy(Self.isValidManagedShare),
               Set(payload.shares.map(\.id)).count == payload.shares.count
         else { return nil }
 
@@ -410,7 +434,7 @@ enum SupportPackageService {
         let shares = settings.shares.enumerated().map { index, share in
             let host = share.host ?? ""
             let hasSavedCredentials = !host.isEmpty && settings.hasCredentials(for: host)
-                || share.cachedIPAddresses.contains(where: settings.hasCredentials(for:))
+                || share.orderedSessionVerifiedIPAddresses.contains(where: settings.hasCredentials(for:))
             let requiredVPNName = share.rules.requiredVPNName
             let runtime = monitor.runtimeState(for: share)
             let reliability = eventLog.reliabilitySummary(for: share.id, at: generatedAt)
@@ -420,7 +444,7 @@ enum SupportPackageService {
                 status: monitor.status(for: share).label,
                 statusDetail: diagnosticDetail(runtime.status.detail),
                 hasSavedCredentials: hasSavedCredentials,
-                hasCachedFallbackAddress: !share.cachedIPAddresses.isEmpty,
+                hasCachedFallbackAddress: !share.orderedSessionVerifiedIPAddresses.isEmpty,
                 recentAddressChangeCount: share.recentIPAddressChangeCount(at: generatedAt),
                 connectionMode: share.connectionMode.rawValue,
                 keepsMounted: share.maintainsConnection,

@@ -307,6 +307,7 @@ final class NetworkShareTests: XCTestCase {
         XCTAssertFalse(share.rules.hasWiFiNetworkRule)
         XCTAssertTrue(share.prefersIPv4)
         XCTAssertTrue(share.cachedIPAddresses.isEmpty)
+        XCTAssertFalse(share.cachedIPAddressesAreSessionVerified)
         XCTAssertTrue(share.ipAddressChangeObservations.isEmpty)
     }
 
@@ -330,6 +331,7 @@ final class NetworkShareTests: XCTestCase {
         XCTAssertTrue(share.prefersIPv4)
         XCTAssertEqual(share.cachedIPAddresses, ["192.168.1.20"])
         XCTAssertEqual(share.cachedIPAddress, "192.168.1.20")
+        XCTAssertFalse(share.cachedIPAddressesAreSessionVerified)
     }
 
     func testIPAddressIdentification() {
@@ -395,26 +397,54 @@ final class NetworkShareTests: XCTestCase {
         )
 
         XCTAssertEqual(
-            share.recordResolvedIPAddress("192.168.1.20", observedAt: now.addingTimeInterval(-300)),
+            share.recordSessionVerifiedIPAddress("192.168.1.20", observedAt: now.addingTimeInterval(-300)),
             .initial
         )
         XCTAssertEqual(
-            share.recordResolvedIPAddress("192.168.1.20", observedAt: now.addingTimeInterval(-200)),
+            share.recordSessionVerifiedIPAddress("192.168.1.20", observedAt: now.addingTimeInterval(-200)),
             .unchanged
         )
         XCTAssertEqual(
-            share.recordResolvedIPAddress("192.168.1.21", observedAt: now.addingTimeInterval(-100)),
+            share.recordSessionVerifiedIPAddress("192.168.1.21", observedAt: now.addingTimeInterval(-100)),
             .changed(recentChangeCount: 1)
         )
         XCTAssertEqual(
-            share.recordResolvedIPAddress("192.168.1.22", observedAt: now),
+            share.recordSessionVerifiedIPAddress("192.168.1.22", observedAt: now),
             .changed(recentChangeCount: 2)
         )
 
         XCTAssertEqual(share.host, "server.local")
         XCTAssertEqual(share.cachedIPAddress, "192.168.1.22")
+        XCTAssertTrue(share.cachedIPAddressesAreSessionVerified)
         XCTAssertEqual(share.recentIPAddressChangeCount(at: now), 2)
         XCTAssertTrue(share.hasUnstableIPAddress(at: now))
+    }
+
+    func testMountOverrideRequiresSessionEvidenceOrUserApproval() throws {
+        let configuredURL = try XCTUnwrap(URL(string: "smb://server.local/Media"))
+        let verifiedURL = try XCTUnwrap(URL(string: "smb://192.168.1.20/Media"))
+        let aliasURL = try XCTUnwrap(URL(string: "smb://server/Media"))
+        let otherPathURL = try XCTUnwrap(URL(string: "smb://192.168.1.20/Private"))
+        let unverified = NetworkShare(
+            displayName: "Media",
+            urlString: configuredURL.absoluteString,
+            mountPath: "/Volumes/Media",
+            cachedIPAddress: "192.168.1.20"
+        )
+        let verified = NetworkShare(
+            displayName: "Media",
+            urlString: configuredURL.absoluteString,
+            mountPath: "/Volumes/Media",
+            cachedIPAddress: "192.168.1.20",
+            cachedIPAddressesAreSessionVerified: true
+        )
+
+        XCTAssertFalse(MountOverrideTrust.none.authorizes(verifiedURL, for: verified))
+        XCTAssertFalse(MountOverrideTrust.none.authorizes(aliasURL, for: verified))
+        XCTAssertFalse(MountOverrideTrust.sessionVerifiedAddress.authorizes(verifiedURL, for: unverified))
+        XCTAssertTrue(MountOverrideTrust.sessionVerifiedAddress.authorizes(verifiedURL, for: verified))
+        XCTAssertTrue(MountOverrideTrust.userApprovedDiagnostic.authorizes(verifiedURL, for: unverified))
+        XCTAssertFalse(MountOverrideTrust.userApprovedDiagnostic.authorizes(otherPathURL, for: verified))
     }
 
     func testLegacyRuleActionFieldsRemainDecodable() throws {
@@ -912,15 +942,22 @@ final class ShareMonitorRegressionTests: XCTestCase {
             connectionMode: vpn ? .adaptive : .keepConnected,
             rules: vpn ? ShareRules(vpnRuleEnabled: true, vpnName: "Work VPN", connectVPNAutomatically: false) : ShareRules()
         )
+        let managedConfigurationProvider: (any ManagedConfigurationProviding)?
         if managed {
             let payload = ManagedConfigurationPayload(
                 formatVersion: ManagedConfigurationPayload.currentFormatVersion,
                 shares: [PortableShareConfiguration(share: share)],
                 monitoring: nil
             )
-            defaults.set(try JSONEncoder().encode(payload), forKey: ManagedConfigurationService.defaultsKey)
+            managedConfigurationProvider = StubManagedConfigurationProvider(payload: payload)
+        } else {
+            managedConfigurationProvider = nil
         }
-        let settings = SettingsStore(defaults: defaults, credentialStore: RecordingCredentialStore())
+        let settings = SettingsStore(
+            defaults: defaults,
+            credentialStore: RecordingCredentialStore(),
+            managedConfigurationProvider: managedConfigurationProvider
+        )
         if !managed { settings.addShare(share) }
         let monitor = ShareMonitor(
             settings: settings,
@@ -1386,7 +1423,8 @@ final class ShareMonitorRetryTests: XCTestCase {
             displayName: "Media",
             urlString: "smb://server.local/Media",
             mountPath: "/Volumes/Media",
-            cachedIPAddresses: ["fd00::20", "192.168.1.20"]
+            cachedIPAddresses: ["fd00::20", "192.168.1.20"],
+            cachedIPAddressesAreSessionVerified: true
         )
         settings.addShare(share)
         let mountedURL = URL(fileURLWithPath: "/Volumes/Media", isDirectory: true)
@@ -1409,10 +1447,49 @@ final class ShareMonitorRetryTests: XCTestCase {
 
         await monitor.evaluate(share, reason: .timer)
         let overrides = await mountService.mountURLOverrides
+        let overrideTrusts = await mountService.mountOverrideTrusts
 
         XCTAssertEqual(network.reachedHosts, ["server.local", "192.168.1.20", "fd00::20"])
         XCTAssertEqual(overrides.first.flatMap { $0 }?.host(percentEncoded: false), "fd00::20")
+        XCTAssertEqual(overrideTrusts, [.sessionVerifiedAddress])
         XCTAssertEqual(monitor.status(for: share), .connected)
+    }
+
+    @MainActor
+    func testVPNFallbackIgnoresUnverifiedLegacyAddress() async {
+        let suiteName = "OtterTests.ShareMonitorRetryTests.UnverifiedFallback"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        let settings = SettingsStore(defaults: defaults, credentialStore: RecordingCredentialStore())
+        let share = NetworkShare(
+            displayName: "Media",
+            urlString: "smb://server.local/Media",
+            mountPath: "/Volumes/Media",
+            cachedIPAddress: "192.168.1.20"
+        )
+        settings.addShare(share)
+        let mountService = StubMountService(mountResult: URL(fileURLWithPath: "/Volumes/Media"))
+        let network = StubNetworkReachability(
+            isOnline: true,
+            isReachable: false,
+            isVPNConnected: true,
+            reachableHosts: ["192.168.1.20"]
+        )
+        let monitor = ShareMonitor(
+            settings: settings,
+            mountService: mountService,
+            wakeOnLANService: StubWakeOnLANService(),
+            networkService: network,
+            notificationService: RecordingNotificationService(),
+            eventLog: ShareEventLog(defaults: defaults),
+            defaults: defaults
+        )
+
+        await monitor.evaluate(share, reason: .timer)
+        let mountCallCount = await mountService.mountCallCount
+
+        XCTAssertEqual(network.reachedHosts, ["server.local"])
+        XCTAssertEqual(mountCallCount, 0)
     }
 
     @MainActor
@@ -2000,7 +2077,10 @@ final class ConnectionDoctorTests: XCTestCase {
         )
         settings.addShare(share)
         let mountedURL = URL(fileURLWithPath: "/Volumes/Media", isDirectory: true)
-        let mountService = StubMountService(mountedURL: mountedURL)
+        let mountService = StubMountService(
+            mountedURL: mountedURL,
+            mountedServerIPAddresses: ["192.168.1.20"]
+        )
         let network = StubNetworkReachability(isOnline: true, isReachable: true)
         let monitor = makeMonitor(
             settings: settings,
@@ -2022,8 +2102,45 @@ final class ConnectionDoctorTests: XCTestCase {
 
         XCTAssertEqual(settings.share(id: share.id)?.host, "server.local")
         XCTAssertEqual(settings.share(id: share.id)?.cachedIPAddress, "192.168.1.20")
+        XCTAssertTrue(settings.share(id: share.id)?.cachedIPAddressesAreSessionVerified == true)
         XCTAssertEqual(stability?.status, .passed)
         XCTAssertTrue(stability?.detail.contains("hostname remains primary") == true)
+    }
+
+    @MainActor
+    func testResolverOnlyAddressIsNotCachedAsFallback() async {
+        let suiteName = "OtterTests.ConnectionDoctorTests.ResolverOnlyCache"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        let settings = SettingsStore(defaults: defaults, credentialStore: RecordingCredentialStore())
+        let share = NetworkShare(
+            displayName: "Media",
+            urlString: "smb://server.local/Media",
+            mountPath: "/Volumes/Media"
+        )
+        settings.addShare(share)
+        let mountedURL = URL(fileURLWithPath: "/Volumes/Media", isDirectory: true)
+        let mountService = StubMountService(mountedURL: mountedURL)
+        let network = StubNetworkReachability(isOnline: true, isReachable: true)
+        let monitor = makeMonitor(
+            settings: settings,
+            mountService: mountService,
+            network: network,
+            defaults: defaults
+        )
+        let doctor = ConnectionDoctor(
+            settings: settings,
+            mountService: mountService,
+            mountHealthService: StubMountHealthService(result: .healthy),
+            networkService: network,
+            monitor: monitor,
+            hostResolver: StubHostResolver(result: "203.0.113.42")
+        )
+
+        _ = await doctor.run(for: share, attemptMount: false)
+
+        XCTAssertTrue(settings.share(id: share.id)?.cachedIPAddresses.isEmpty == true)
+        XCTAssertFalse(settings.share(id: share.id)?.cachedIPAddressesAreSessionVerified == true)
     }
 
     @MainActor
@@ -2428,6 +2545,76 @@ final class ConnectionDoctorTests: XCTestCase {
     }
 
     @MainActor
+    func testCopiedReportRedactsVPNNameFromDiagnosticsAndRepair() async {
+        let suiteName = "OtterTests.ConnectionDoctorTests.VPNNameRedaction"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        let settings = SettingsStore(defaults: defaults, credentialStore: RecordingCredentialStore())
+        let vpnName = "SecretCorp Production Tunnel"
+        let share = NetworkShare(
+            displayName: "Media",
+            urlString: "smb://server.local/Media",
+            mountPath: "/Volumes/Media",
+            connectionMode: .adaptive,
+            rules: ShareRules(
+                vpnRuleEnabled: true,
+                vpnName: vpnName,
+                connectVPNAutomatically: false
+            )
+        )
+        settings.addShare(share)
+        let mountService = StubMountService()
+        let network = StubNetworkReachability(isOnline: true, isReachable: false)
+        let monitor = makeMonitor(
+            settings: settings,
+            mountService: mountService,
+            network: network,
+            defaults: defaults
+        )
+        let doctor = ConnectionDoctor(
+            settings: settings,
+            mountService: mountService,
+            mountHealthService: StubMountHealthService(),
+            networkService: network,
+            monitor: monitor,
+            hostResolver: StubHostResolver(result: nil)
+        )
+
+        await monitor.evaluate(share, reason: .timer)
+        let report = await doctor.run(for: share, attemptMount: false)
+        let repairStep = await doctor.attemptRepair(for: share)
+        let copiedReport = ConnectionDiagnosticReport(
+            generatedAt: report.generatedAt,
+            steps: [repairStep] + report.steps,
+            hasRepairableItems: report.hasRepairableItems
+        ).redactedText
+        let conditionsStep = report.steps.first { $0.title == "Connection conditions" }
+
+        XCTAssertTrue(conditionsStep?.detail.contains(vpnName) == true)
+        XCTAssertTrue(repairStep.detail.contains(vpnName))
+        XCTAssertFalse(copiedReport.contains(vpnName))
+        XCTAssertTrue(copiedReport.contains("Connect to the configured VPN to satisfy this share's VPN condition."))
+        XCTAssertTrue(copiedReport.contains("Connect to the configured VPN to access this server."))
+    }
+
+    func testCopiedReportNormalizesLineBreaksInAllowedDetail() {
+        let report = ConnectionDiagnosticReport(
+            generatedAt: Date(timeIntervalSince1970: 0),
+            steps: [
+                ConnectionDiagnosticStep(
+                    title: "Network path",
+                    detail: "Active path\n[FAILED] Forged report entry",
+                    status: .passed,
+                    exportPolicy: .include
+                )
+            ]
+        ).redactedText
+
+        XCTAssertFalse(report.contains("\n[FAILED] Forged report entry"))
+        XCTAssertTrue(report.contains("[PASSED] Network path: Active path [FAILED] Forged report entry"))
+    }
+
+    @MainActor
     private func makeMonitor(
         settings: SettingsStore,
         mountService: StubMountService,
@@ -2482,6 +2669,77 @@ final class ProblemNotificationTrackerTests: XCTestCase {
     }
 }
 
+final class ManagedConfigurationServiceTests: XCTestCase {
+    func testForcedNestedConfigurationCannotBeShadowedByOrdinaryDirectValue() throws {
+        let ordinaryPayload = makePayload(name: "User Share", id: "00000000-0000-0000-0000-000000000101")
+        let managedPayload = makePayload(name: "Managed Share", id: "00000000-0000-0000-0000-000000000102")
+        let values: [String: Any] = [
+            ManagedConfigurationService.defaultsKey: try propertyListValue(for: ordinaryPayload),
+            ManagedConfigurationService.managedPreferencesKey: [
+                ManagedConfigurationService.defaultsKey: try propertyListValue(for: managedPayload)
+            ]
+        ]
+        let preferences = StubManagedPreferences(
+            values: values,
+            forcedKeys: [ManagedConfigurationService.managedPreferencesKey]
+        )
+
+        XCTAssertEqual(ManagedConfigurationService(preferences: preferences).load(), managedPayload)
+    }
+
+    func testOrdinaryDirectConfigurationIsIgnored() throws {
+        let payload = makePayload(name: "User Share", id: "00000000-0000-0000-0000-000000000103")
+        let preferences = StubManagedPreferences(
+            values: [ManagedConfigurationService.defaultsKey: try propertyListValue(for: payload)],
+            forcedKeys: []
+        )
+
+        XCTAssertNil(ManagedConfigurationService(preferences: preferences).load())
+    }
+
+    func testOrdinaryNestedConfigurationIsIgnored() throws {
+        let payload = makePayload(name: "User Share", id: "00000000-0000-0000-0000-000000000104")
+        let preferences = StubManagedPreferences(
+            values: [
+                ManagedConfigurationService.managedPreferencesKey: [
+                    ManagedConfigurationService.defaultsKey: try propertyListValue(for: payload)
+                ]
+            ],
+            forcedKeys: []
+        )
+
+        XCTAssertNil(ManagedConfigurationService(preferences: preferences).load())
+    }
+
+    func testForcedDirectConfigurationRemainsSupported() throws {
+        let payload = makePayload(name: "Managed Share", id: "00000000-0000-0000-0000-000000000105")
+        let preferences = StubManagedPreferences(
+            values: [ManagedConfigurationService.defaultsKey: try propertyListValue(for: payload)],
+            forcedKeys: [ManagedConfigurationService.defaultsKey]
+        )
+
+        XCTAssertEqual(ManagedConfigurationService(preferences: preferences).load(), payload)
+    }
+
+    private func makePayload(name: String, id: String) -> ManagedConfigurationPayload {
+        let share = NetworkShare(
+            id: UUID(uuidString: id)!,
+            displayName: name,
+            urlString: "smb://managed.example/Media",
+            mountPath: "/Volumes/Media"
+        )
+        return ManagedConfigurationPayload(
+            formatVersion: ManagedConfigurationPayload.currentFormatVersion,
+            shares: [PortableShareConfiguration(share: share)],
+            monitoring: nil
+        )
+    }
+
+    private func propertyListValue(for payload: ManagedConfigurationPayload) throws -> Any {
+        try JSONSerialization.jsonObject(with: JSONEncoder().encode(payload))
+    }
+}
+
 final class SettingsStoreTests: XCTestCase {
     @MainActor
     func testAddedOnboardingSharePersistsImmediately() {
@@ -2503,6 +2761,27 @@ final class SettingsStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testLegacyResolverCacheAndCredentialAliasAreDiscarded() throws {
+        let suiteName = "OtterTests.SettingsStoreTests.UnverifiedCacheMigration"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        let legacyShare = NetworkShare(
+            displayName: "Media",
+            urlString: "smb://server.local/Media",
+            mountPath: "/Volumes/Media",
+            cachedIPAddress: "192.168.1.20"
+        )
+        defaults.set(try JSONEncoder().encode([legacyShare]), forKey: "configuredShares")
+        let credentialStore = RecordingCredentialStore()
+
+        let store = SettingsStore(defaults: defaults, credentialStore: credentialStore)
+
+        XCTAssertTrue(store.share(id: legacyShare.id)?.cachedIPAddresses.isEmpty == true)
+        XCTAssertFalse(store.share(id: legacyShare.id)?.cachedIPAddressesAreSessionVerified == true)
+        XCTAssertEqual(credentialStore.removedHosts, ["192.168.1.20"])
+    }
+
+    @MainActor
     func testMultipleResolvedAddressesDoNotCreateFalseChangeHistoryWhenOrderChanges() {
         let suiteName = "OtterTests.SettingsStoreTests.MultiAddressCache"
         let defaults = UserDefaults(suiteName: suiteName)!
@@ -2516,14 +2795,15 @@ final class SettingsStoreTests: XCTestCase {
         store.addShare(share)
 
         XCTAssertEqual(
-            store.recordResolvedIPAddresses(["fd00::20", "192.168.1.20", "192.168.1.21"], for: share.id),
+            store.recordSessionVerifiedIPAddresses(["fd00::20", "192.168.1.20", "192.168.1.21"], for: share.id),
             .initial
         )
         XCTAssertEqual(
-            store.recordResolvedIPAddresses(["192.168.1.21", "fd00::20", "192.168.1.20"], for: share.id),
+            store.recordSessionVerifiedIPAddresses(["192.168.1.21", "fd00::20", "192.168.1.20"], for: share.id),
             .unchanged
         )
         XCTAssertEqual(store.share(id: share.id)?.cachedIPAddress, "192.168.1.20")
+        XCTAssertTrue(store.share(id: share.id)?.cachedIPAddressesAreSessionVerified == true)
         XCTAssertEqual(
             store.share(id: share.id)?.orderedCachedIPAddresses,
             ["192.168.1.20", "192.168.1.21", "fd00::20"]
@@ -2624,17 +2904,17 @@ final class SettingsStoreTests: XCTestCase {
         let first = NetworkShare(
             displayName: "Media",
             urlString: "smb://server.local/Media",
-            mountPath: "/Volumes/Media",
-            cachedIPAddress: "192.168.1.20"
+            mountPath: "/Volumes/Media"
         )
         let second = NetworkShare(
             displayName: "Backups",
             urlString: "smb://server.local/Backups",
-            mountPath: "/Volumes/Backups",
-            cachedIPAddress: "192.168.1.20"
+            mountPath: "/Volumes/Backups"
         )
         store.addShare(first)
         store.addShare(second)
+        store.recordSessionVerifiedIPAddress("192.168.1.20", for: first.id)
+        store.recordSessionVerifiedIPAddress("192.168.1.20", for: second.id)
 
         store.removeShare(id: first.id)
         XCTAssertTrue(credentialStore.removedHosts.isEmpty)
@@ -2807,6 +3087,43 @@ final class SettingsStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testOrdinaryPreferenceDoesNotBecomeManagedState() throws {
+        let suiteName = "OtterTests.SettingsStoreTests.UnmanagedConfiguration"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        defaults.set(
+            try JSONEncoder().encode(
+                AppPreferences(fallbackCheckInterval: 45, recoverUnresponsiveMounts: false)
+            ),
+            forKey: "preferences"
+        )
+        let share = NetworkShare(
+            id: UUID(uuidString: "00000000-0000-0000-0000-000000000122")!,
+            displayName: "User Injected Share",
+            urlString: "smb://user.example/Media",
+            mountPath: "/Volumes/Media",
+            connectionMode: .keepConnected
+        )
+        let payload = ManagedConfigurationPayload(
+            formatVersion: ManagedConfigurationPayload.currentFormatVersion,
+            shares: [PortableShareConfiguration(share: share)],
+            monitoring: PortableMonitoringConfiguration(
+                fallbackCheckInterval: 120,
+                recoverUnresponsiveMounts: true
+            )
+        )
+        defaults.set(try JSONEncoder().encode(payload), forKey: ManagedConfigurationService.defaultsKey)
+
+        let store = SettingsStore(defaults: defaults, credentialStore: RecordingCredentialStore())
+
+        XCTAssertNil(store.share(id: share.id))
+        XCTAssertFalse(store.isManagedShare(id: share.id))
+        XCTAssertFalse(store.hasManagedMonitoringSettings)
+        XCTAssertEqual(store.preferences.fallbackCheckInterval, 45)
+        XCTAssertFalse(store.preferences.recoverUnresponsiveMounts)
+    }
+
+    @MainActor
     func testManagedConfigurationIsAuthoritativeButAllowsRuntimePause() throws {
         let suiteName = "OtterTests.SettingsStoreTests.Managed"
         let defaults = UserDefaults(suiteName: suiteName)!
@@ -2833,11 +3150,12 @@ final class SettingsStoreTests: XCTestCase {
                 recoverUnresponsiveMounts: true
             )
         )
-        let payloadData = try JSONEncoder().encode(payload)
-        let payloadObject = try JSONSerialization.jsonObject(with: payloadData)
-        defaults.set(payloadObject, forKey: ManagedConfigurationService.defaultsKey)
 
-        let store = SettingsStore(defaults: defaults, credentialStore: RecordingCredentialStore())
+        let store = SettingsStore(
+            defaults: defaults,
+            credentialStore: RecordingCredentialStore(),
+            managedConfigurationProvider: StubManagedConfigurationProvider(payload: payload)
+        )
         XCTAssertTrue(store.isManagedShare(id: managedShare.id))
         XCTAssertEqual(store.share(id: managedShare.id)?.displayName, "Managed Media")
         XCTAssertEqual(store.preferences.fallbackCheckInterval, 120)
@@ -2861,10 +3179,10 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertEqual(store.preferences.fallbackCheckInterval, 120)
         XCTAssertTrue(store.preferences.recoverUnresponsiveMounts)
 
-        defaults.removeObject(forKey: ManagedConfigurationService.defaultsKey)
         let storeAfterProfileRemoval = SettingsStore(
             defaults: defaults,
-            credentialStore: RecordingCredentialStore()
+            credentialStore: RecordingCredentialStore(),
+            managedConfigurationProvider: StubManagedConfigurationProvider(payload: nil)
         )
         XCTAssertNil(storeAfterProfileRemoval.share(id: managedShare.id))
         XCTAssertEqual(storeAfterProfileRemoval.preferences.fallbackCheckInterval, 45)
@@ -3081,6 +3399,31 @@ private struct StubHostResolver: HostResolving {
     }
 }
 
+private struct StubManagedConfigurationProvider: ManagedConfigurationProviding {
+    let payload: ManagedConfigurationPayload?
+
+    func load() -> ManagedConfigurationPayload? {
+        payload
+    }
+}
+
+private struct StubManagedPreferences: ManagedPreferencesReading {
+    let values: [String: Any]
+    let forcedKeys: Set<String>
+
+    func object(forKey defaultName: String) -> Any? {
+        values[defaultName]
+    }
+
+    func dictionary(forKey defaultName: String) -> [String: Any]? {
+        values[defaultName] as? [String: Any]
+    }
+
+    func objectIsForced(forKey key: String) -> Bool {
+        forcedKeys.contains(key)
+    }
+}
+
 private final class RecordingCredentialStore: CredentialStoring, @unchecked Sendable {
     var removedHosts: [String] = []
 
@@ -3100,7 +3443,9 @@ private final class RecordingCredentialStore: CredentialStoring, @unchecked Send
 private actor StubMountService: MountServicing {
     private(set) var mountCallCount = 0
     private(set) var mountURLOverrides: [URL?] = []
+    private(set) var mountOverrideTrusts: [MountOverrideTrust] = []
     private let mountedURLValue: URL?
+    private let mountedServerIPAddressesValue: [String]
     private let mountResult: URL?
     private let mountError: MountServiceError?
     private let unmountError: MountServiceError?
@@ -3109,12 +3454,14 @@ private actor StubMountService: MountServicing {
 
     init(
         mountedURL: URL? = nil,
+        mountedServerIPAddresses: [String] = [],
         mountResult: URL? = nil,
         mountError: MountServiceError? = nil,
         unmountError: MountServiceError? = nil,
         mountedURLReadsBeforeMissing: Int? = nil
     ) {
         self.mountedURLValue = mountedURL
+        self.mountedServerIPAddressesValue = mountedServerIPAddresses
         self.mountResult = mountResult
         self.mountError = mountError
         self.unmountError = unmountError
@@ -3130,9 +3477,18 @@ private actor StubMountService: MountServicing {
         return mountedURLValue
     }
 
-    func mount(_ share: NetworkShare, urlOverride: URL?) async throws -> URL? {
+    func mountedServerIPAddresses(for share: NetworkShare) async -> [String] {
+        mountedServerIPAddressesValue
+    }
+
+    func mount(
+        _ share: NetworkShare,
+        urlOverride: URL?,
+        overrideTrust: MountOverrideTrust
+    ) async throws -> URL? {
         mountCallCount += 1
         mountURLOverrides.append(urlOverride)
+        mountOverrideTrusts.append(overrideTrust)
         if let mountError { throw mountError }
         return mountResult
     }
@@ -4540,7 +4896,7 @@ final class ConnectionModeBehaviorTests: XCTestCase {
 }
 
 final class ServerAliasTests: XCTestCase {
-    func testDotLocalHostResolvesToTheBrowsedName() {
+    func testDotLocalConfiguredHostDeterminesCanonicalName() {
         XCTAssertEqual(ServerAlias.canonicalHost(for: "RoonieNAS-Pro.local"), "roonienas-pro")
     }
 
@@ -4548,16 +4904,8 @@ final class ServerAliasTests: XCTestCase {
         XCTAssertEqual(ServerAlias.canonicalHost(for: "Living Room NAS._smb._tcp.local"), "living room nas")
     }
 
-    func testAdvertisedSpellingIsPreferredOverTheStrippedName() {
-        XCTAssertEqual(
-            ServerAlias.canonicalHost(for: "RoonieNAS-Pro.local", advertisedNames: ["RoonieNAS-Pro"]),
-            "RoonieNAS-Pro"
-        )
-    }
-
     func testHostThatIsAlreadyTheBrowsedNameIsNotAnAlias() {
         XCTAssertNil(ServerAlias.canonicalHost(for: "RoonieNAS-Pro"))
-        XCTAssertNil(ServerAlias.canonicalHost(for: "RoonieNAS-Pro", advertisedNames: ["RoonieNAS-Pro"]))
     }
 
     func testOrdinaryDNSNamesAndIPAddressesAreLeftAlone() {
@@ -4691,7 +5039,8 @@ final class ShareDeduplicationTests: XCTestCase {
             displayName: "Vault",
             urlString: "smb://nas.local/Vault",
             mountPath: "/Volumes/Vault",
-            cachedIPAddresses: ["10.11.1.241"]
+            cachedIPAddresses: ["10.11.1.241"],
+            cachedIPAddressesAreSessionVerified: true
         )
         let volumes = [
             MountedShareSuggestion(displayName: "Vault", urlString: "smb://nas.local/Vault", mountPath: "/Volumes/Vault"),
@@ -4714,7 +5063,8 @@ final class ShareDeduplicationTests: XCTestCase {
             displayName: "Vault",
             urlString: "smb://nas.local/Vault",
             mountPath: "/Volumes/Vault-1",
-            cachedIPAddresses: ["10.11.1.241"]
+            cachedIPAddresses: ["10.11.1.241"],
+            cachedIPAddressesAreSessionVerified: true
         )
         let matches = [
             MountedShareSuggestion(displayName: "Vault", urlString: "smb://10.11.1.241/Vault", mountPath: "/Volumes/Vault-1"),
@@ -4728,7 +5078,7 @@ final class ShareDeduplicationTests: XCTestCase {
     }
 
     @MainActor
-    func testConnectedAliasShareIsReconnectedThroughTheBrowsedName() async {
+    func testConnectedAliasShareIsReconnectedAfterConfirmation() async {
         let (settings, defaults) = makeSettings("Canonical")
         let share = NetworkShare(
             displayName: "Vault",
@@ -4749,7 +5099,7 @@ final class ShareDeduplicationTests: XCTestCase {
             eventLog: eventLog,
             credentialStore: RecordingCredentialStore(),
             resolver: StubHostResolver(result: "10.11.1.241"),
-            advertisedServerNames: { ["RoonieNAS-Pro"] },
+            confirmCanonicalReconnect: { _, _, _ in true },
             discoverVolumes: { [] },
             unmountVolume: { _ in true },
             workspaceNotificationCenter: NotificationCenter(),
@@ -4767,6 +5117,60 @@ final class ShareDeduplicationTests: XCTestCase {
         // has nothing left to do.
         await service.scan()
         XCTAssertEqual(service.recentResolutions.count, 1)
+    }
+
+    @MainActor
+    func testResolverOverlapCannotReconnectWithoutConfirmation() async {
+        let (settings, defaults) = makeSettings("ConfirmationRequired")
+        let share = NetworkShare(
+            displayName: "Vault",
+            urlString: "smb://RoonieNAS-Pro.local/Vault",
+            mountPath: "/Volumes/Vault"
+        )
+        settings.addShare(share)
+
+        let eventLog = ShareEventLog(defaults: defaults)
+        let mountedURL = URL(fileURLWithPath: "/Volumes/Vault", isDirectory: true)
+        let mountService = StubMountService(mountedURL: mountedURL, mountResult: mountedURL)
+        let monitor = ShareMonitor(
+            settings: settings,
+            mountService: mountService,
+            wakeOnLANService: StubWakeOnLANService(),
+            networkService: StubNetworkReachability(isOnline: true, isReachable: true),
+            notificationService: RecordingNotificationService(),
+            eventLog: eventLog,
+            defaults: defaults
+        )
+        await monitor.evaluate(share, reason: .manual, force: true)
+
+        let credentials = AliasCredentialStore(hosts: ["RoonieNAS-Pro._smb._tcp.local"])
+        var requestedChange: (from: String, to: String)?
+        let service = ShareDeduplicationService(
+            settings: settings,
+            monitor: monitor,
+            eventLog: eventLog,
+            credentialStore: credentials,
+            resolver: StubHostResolver(result: "10.11.1.241"),
+            confirmCanonicalReconnect: { _, fromHost, toHost in
+                requestedChange = (fromHost, toHost)
+                return false
+            },
+            discoverVolumes: { [] },
+            unmountVolume: { _ in true },
+            workspaceNotificationCenter: NotificationCenter(),
+            scanDelay: 0
+        )
+
+        await service.scan()
+
+        let unmountCallCount = await mountService.unmountCallCount
+        XCTAssertEqual(requestedChange?.from, "RoonieNAS-Pro.local")
+        XCTAssertEqual(requestedChange?.to, "roonienas-pro")
+        XCTAssertEqual(settings.share(id: share.id)?.urlString, share.urlString)
+        XCTAssertTrue(credentials.syncedPairs.isEmpty)
+        XCTAssertEqual(unmountCallCount, 0)
+        XCTAssertEqual(monitor.status(for: share), .connected)
+        XCTAssertTrue(service.recentResolutions.isEmpty)
     }
 
     @MainActor
@@ -4839,7 +5243,8 @@ final class ShareDeduplicationTests: XCTestCase {
             displayName: "Vault",
             urlString: "smb://nas.local/Vault",
             mountPath: "/Volumes/Vault",
-            cachedIPAddresses: ["10.11.1.241"]
+            cachedIPAddresses: ["10.11.1.241"],
+            cachedIPAddressesAreSessionVerified: true
         )
         settings.addShare(share)
 
@@ -4937,7 +5342,7 @@ extension ShareDeduplicationTests {
             eventLog: eventLog,
             credentialStore: credentials,
             resolver: StubHostResolver(result: "10.11.1.241"),
-            advertisedServerNames: { ["RoonieNAS-Pro"] },
+            confirmCanonicalReconnect: { _, _, _ in true },
             discoverVolumes: { [] },
             unmountVolume: { _ in true },
             workspaceNotificationCenter: NotificationCenter(),
@@ -4946,8 +5351,8 @@ extension ShareDeduplicationTests {
 
         await service.scan()
 
-        XCTAssertEqual(settings.share(id: share.id)?.urlString, "smb://RoonieNAS-Pro/Vault")
-        XCTAssertEqual(credentials.syncedPairs.map(\.to), ["RoonieNAS-Pro"])
+        XCTAssertEqual(settings.share(id: share.id)?.urlString, "smb://roonienas-pro/Vault")
+        XCTAssertEqual(credentials.syncedPairs.map(\.to), ["roonienas-pro"])
         XCTAssertEqual(credentials.syncedPairs.map(\.from), ["RoonieNAS-Pro._smb._tcp.local"])
     }
 
@@ -4976,6 +5381,7 @@ extension ShareDeduplicationTests {
             eventLog: eventLog,
             credentialStore: credentials,
             resolver: StubHostResolver(result: "10.11.1.241"),
+            confirmCanonicalReconnect: { _, _, _ in true },
             discoverVolumes: { [] },
             unmountVolume: { _ in true },
             workspaceNotificationCenter: NotificationCenter(),
@@ -5066,6 +5472,7 @@ final class NASDiagnosticsTests: XCTestCase {
         XCTAssertEqual(smb.multichannel, true)
         XCTAssertEqual(smb.channels?.count, 2)
         XCTAssertEqual(smb.channels?.filter(\.isActive).count, 1)
+        XCTAssertEqual(smb.activeChannels?.compactMap(\.serverIP), ["192.168.1.20"])
         XCTAssertEqual(smb.channels?.first(where: \.isActive)?.linkMbps, 2500)
         XCTAssertNil(SMBMultichannelInspector.parseJSON(fixture, mountPath: "/Volumes/Missing", into: SMBDiagnostic()))
     }
@@ -5186,7 +5593,9 @@ extension NASDiagnosticsTests {
         let completed = await monitor.remountForMaintenance(share, diagnosticURL: override)
         XCTAssertTrue(completed)
         let overrides = await mount.mountURLOverrides
+        let overrideTrusts = await mount.mountOverrideTrusts
         XCTAssertEqual(overrides, [override])
+        XCTAssertEqual(overrideTrusts, [.userApprovedDiagnostic])
         XCTAssertEqual(settings.share(id: share.id)?.urlString, share.urlString)
         XCTAssertEqual(monitor.status(for: share), .connected)
     }
