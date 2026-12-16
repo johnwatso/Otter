@@ -41,7 +41,7 @@ enum ServerAlias {
     /// Returns nil when the host is already the browsed name, is an IP address,
     /// or is an ordinary DNS name — a name outside `.local` is the address the
     /// user chose, not an alias Otter should rewrite.
-    static func canonicalHost(for host: String, advertisedNames: [String] = []) -> String? {
+    static func canonicalHost(for host: String) -> String? {
         let trimmedHost = host
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "."))
@@ -52,15 +52,6 @@ enum ServerAlias {
               identity != trimmedHost.lowercased()
         else {
             return nil
-        }
-
-        // Bonjour knows the exact spelling Finder displays. Fall back to the
-        // stripped identity when discovery isn't running or the server isn't
-        // currently advertising.
-        if let advertisedName = advertisedNames.first(where: { self.identity(for: $0) == identity }),
-           !advertisedName.isEmpty,
-           advertisedName.lowercased() != trimmedHost.lowercased() {
-            return advertisedName
         }
 
         return identity
@@ -169,7 +160,7 @@ final class ShareDeduplicationService: ObservableObject {
     private let eventLog: ShareEventLog
     private let credentialStore: any CredentialStoring
     private let resolver: any HostResolving
-    private let advertisedServerNames: @MainActor () -> [String]
+    private let confirmCanonicalReconnect: @MainActor (NetworkShare, String, String) async -> Bool
     private let discoverVolumes: @Sendable () async -> [MountedShareSuggestion]
     private let unmountVolume: @Sendable (URL) async -> Bool
     private let workspaceNotificationCenter: NotificationCenter
@@ -194,7 +185,16 @@ final class ShareDeduplicationService: ObservableObject {
         eventLog: ShareEventLog,
         credentialStore: any CredentialStoring = KeychainCredentialStore(),
         resolver: any HostResolving = SystemHostResolver(),
-        advertisedServerNames: @escaping @MainActor () -> [String] = { [] },
+        confirmCanonicalReconnect: @escaping @MainActor (NetworkShare, String, String) async -> Bool = {
+            share, currentHost, canonicalHost in
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Reconnect \(share.displayName) using “\(canonicalHost)”?"
+            alert.informativeText = "Otter found that “\(currentHost)” and “\(canonicalHost)” currently resolve to the same network address, but local name resolution cannot verify a server's identity. Continue only if you recognize both names as the same server. Reconnecting changes the saved address and may copy its SMB credential."
+            alert.addButton(withTitle: "Keep Current Address")
+            alert.addButton(withTitle: "Reconnect")
+            return alert.runModal() == .alertSecondButtonReturn
+        },
         discoverVolumes: @escaping @Sendable () async -> [MountedShareSuggestion] = {
             await Task.detached(priority: .utility) { MountedShareSuggestion.discover() }.value
         },
@@ -216,7 +216,7 @@ final class ShareDeduplicationService: ObservableObject {
         self.eventLog = eventLog
         self.credentialStore = credentialStore
         self.resolver = resolver
-        self.advertisedServerNames = advertisedServerNames
+        self.confirmCanonicalReconnect = confirmCanonicalReconnect
         self.discoverVolumes = discoverVolumes
         self.unmountVolume = unmountVolume
         self.workspaceNotificationCenter = workspaceNotificationCenter
@@ -288,8 +288,8 @@ final class ShareDeduplicationService: ObservableObject {
         )
     }
 
-    /// Reconnects a share whose address is an alias of the name the server is
-    /// browsed under, so Finder stops listing the server twice.
+    /// Offers to reconnect a share whose address is an alias of its canonical
+    /// name, so Finder stops listing the server twice after the user approves.
     private func reconnectUnderCanonicalHost(for share: NetworkShare) async {
         // Only a connected share is worth reconnecting: the server is known to
         // be reachable right now, so a failure means the canonical name is
@@ -297,15 +297,21 @@ final class ShareDeduplicationService: ObservableObject {
         guard monitor.status(for: share) == .connected,
               !settings.isManagedShare(id: share.id),
               let host = share.host,
-              let canonicalHost = ServerAlias.canonicalHost(
-                  for: host,
-                  advertisedNames: advertisedServerNames()
-              ),
+              let canonicalHost = ServerAlias.canonicalHost(for: host),
               rejectedCanonicalHosts[share.id]?.contains(canonicalHost.lowercased()) != true,
               let canonicalURLString = ServerAlias.urlString(for: share, replacingHostWith: canonicalHost),
               !settings.isDuplicateShare(urlString: canonicalURLString, excluding: share.id),
-              await isSameServer(host, canonicalHost)
+              await hasOverlappingResolverAddresses(host, canonicalHost)
         else {
+            return
+        }
+
+        // Local DNS, mDNS and Bonjour answers are routing hints, not proof of
+        // the mounted SMB server's identity. The user must authorize the exact
+        // destination before Otter copies credentials, changes configuration,
+        // or unmounts the existing volume.
+        guard await confirmCanonicalReconnect(share, host, canonicalHost) else {
+            rejectedCanonicalHosts[share.id, default: []].insert(canonicalHost.lowercased())
             return
         }
 
@@ -366,10 +372,9 @@ final class ShareDeduplicationService: ObservableObject {
         return credentialStore.syncCredentials(fromHost: savedHost, toHost: canonicalHost) ? .copied : .unavailable
     }
 
-    /// Confirms the two names lead to the same machine before Otter commits to
-    /// the new address. A browsed name that resolves elsewhere — or not at all —
-    /// is not this server.
-    private func isSameServer(_ host: String, _ canonicalHost: String) async -> Bool {
+    /// Narrows the reconnect suggestion to names that currently share a route.
+    /// This is not an identity check; explicit confirmation remains mandatory.
+    private func hasOverlappingResolverAddresses(_ host: String, _ canonicalHost: String) async -> Bool {
         let currentAddresses = Set(await resolver.resolveIPAddresses(for: host).map { $0.lowercased() })
         guard !currentAddresses.isEmpty else { return false }
 
@@ -396,7 +401,7 @@ final class ShareDeduplicationService: ObservableObject {
         guard let shareLocation = NetworkShareLocation(url: share.url) else { return [] }
 
         let shareIdentity = share.host.flatMap { ServerAlias.identity(for: $0) }
-        let cachedAddresses = Set(share.orderedCachedIPAddresses.map { $0.lowercased() })
+        let cachedAddresses = Set(share.orderedSessionVerifiedIPAddresses.map { $0.lowercased() })
         let sharePath = normalizedPath(share.mountPath)
 
         return volumes.filter { volume in

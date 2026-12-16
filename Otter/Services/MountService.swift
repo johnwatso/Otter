@@ -4,6 +4,7 @@ import NetFS
 enum MountServiceError: LocalizedError {
     case invalidURL
     case passwordInURL
+    case untrustedHostOverride
     case cancelled
     case authenticationFailed
     case serverUnreachable
@@ -28,6 +29,8 @@ enum MountServiceError: LocalizedError {
             "The network address is invalid."
         case .passwordInURL:
             "Remove the username or password from the URL and let macOS handle credentials."
+        case .untrustedHostOverride:
+            "The alternate server address was not verified for this share."
         case .cancelled:
             "The connection was canceled."
         case .authenticationFailed:
@@ -61,26 +64,62 @@ actor MountService {
         mountedVolumeURL(for: share)
     }
 
+    func mountedServerIPAddresses(for share: NetworkShare) async -> [String] {
+        guard let mountedURL = mountedVolumeURL(for: share),
+              let source = NASDiagnosticsService.mountedSource(path: mountedURL.path)
+        else {
+            return []
+        }
+
+        var addresses: [String] = []
+        if NetworkShare.isIPAddress(source.server) {
+            addresses.append(source.server)
+        }
+
+        if source.protocolName == "SMB" {
+            let session = await SMBMultichannelInspector().inspect(
+                mountPath: mountedURL.path,
+                into: SMBDiagnostic()
+            )
+            addresses.append(contentsOf: session.activeChannels?.compactMap(\.serverIP) ?? [])
+        }
+
+        var seen = Set<String>()
+        return addresses.filter { address in
+            NetworkShare.isIPAddress(address) && seen.insert(address.lowercased()).inserted
+        }
+    }
+
     @discardableResult
-    func mount(_ share: NetworkShare, urlOverride: URL? = nil) async throws -> URL? {
+    func mount(
+        _ share: NetworkShare,
+        urlOverride: URL? = nil,
+        overrideTrust: MountOverrideTrust = .none
+    ) async throws -> URL? {
         guard let url = urlOverride ?? share.url else {
             throw MountServiceError.invalidURL
         }
 
-        if let urlOverride,
-           let originalHost = share.url?.host(percentEncoded: false),
-           let fallbackHost = urlOverride.host(percentEncoded: false),
-           originalHost != fallbackHost {
-            // macOS files an SMB password under whichever spelling of the
-            // server name was used when it was saved, so the fallback address
-            // looks for it under every alias of the configured host.
-            if let savedHost = credentialStore.savedCredentialHost(matching: originalHost) {
-                _ = credentialStore.syncCredentials(fromHost: savedHost, toHost: fallbackHost)
-            }
-        }
-
         if url.user(percentEncoded: false) != nil || url.password(percentEncoded: false) != nil {
             throw MountServiceError.passwordInURL
+        }
+
+        if let urlOverride {
+            guard overrideTrust.authorizes(urlOverride, for: share) else {
+                throw MountServiceError.untrustedHostOverride
+            }
+
+            if let originalHost = share.url?.host(percentEncoded: false),
+               let fallbackHost = urlOverride.host(percentEncoded: false),
+               originalHost.localizedCaseInsensitiveCompare(fallbackHost) != .orderedSame {
+                // macOS files an SMB password under whichever spelling of the
+                // server name was used when it was saved, so the fallback address
+                // looks for it under every alias of the configured host.
+                if share.connectionProtocol == .smb,
+                   let savedHost = credentialStore.savedCredentialHost(matching: originalHost) {
+                    _ = credentialStore.syncCredentials(fromHost: savedHost, toHost: fallbackHost)
+                }
+            }
         }
 
         // NetFS used to report EEXIST for this case. On macOS 27 it can return
@@ -192,7 +231,7 @@ actor MountService {
         }
 
         if let url = share.url {
-            for cachedIPAddress in share.orderedCachedIPAddresses {
+            for cachedIPAddress in share.orderedSessionVerifiedIPAddresses {
                 guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { continue }
                 components.host = NetworkShare.urlComponentsHost(forIPAddress: cachedIPAddress)
                 if let location = NetworkShareLocation(url: components.url), !locations.contains(location) {
@@ -207,6 +246,42 @@ actor MountService {
     private static let mountedVolumeResourceKeys: Set<URLResourceKey> = [
         .volumeURLForRemountingKey
     ]
+}
+
+extension MountOverrideTrust {
+    func authorizes(_ overrideURL: URL, for share: NetworkShare) -> Bool {
+        guard let configuredURL = share.url,
+              let configuredLocation = NetworkShareLocation(url: configuredURL),
+              let overrideLocation = NetworkShareLocation(url: overrideURL),
+              configuredLocation.scheme == overrideLocation.scheme,
+              configuredLocation.port == overrideLocation.port,
+              configuredLocation.sharePath == overrideLocation.sharePath
+        else {
+            return false
+        }
+
+        guard let configuredHost = configuredURL.host(percentEncoded: false),
+              let overrideHost = overrideURL.host(percentEncoded: false)
+        else {
+            return false
+        }
+
+        if configuredHost.localizedCaseInsensitiveCompare(overrideHost) == .orderedSame {
+            return true
+        }
+
+        guard NetworkShare.isIPAddress(overrideHost) else { return false }
+        switch self {
+        case .none:
+            return false
+        case .sessionVerifiedAddress:
+            return share.orderedSessionVerifiedIPAddresses.contains {
+                $0.localizedCaseInsensitiveCompare(overrideHost) == .orderedSame
+            }
+        case .userApprovedDiagnostic:
+            return true
+        }
+    }
 }
 
 struct NetworkShareLocation: Equatable {

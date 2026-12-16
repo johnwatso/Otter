@@ -231,16 +231,11 @@ final class AppModel: ObservableObject {
             notificationService: notificationService,
             defaults: defaults
         )
-        let discoveryService = self.discoveryService
         self.deduplicationService = ShareDeduplicationService(
             settings: settings,
             monitor: monitor,
             eventLog: eventLog,
-            credentialStore: credentialStore,
-            // Bonjour knows the exact name Finder lists a server under. It is
-            // only browsing while a share editor is open, so deduplication
-            // falls back to the stripped name when nothing is advertised.
-            advertisedServerNames: { discoveryService.servers.map(\.name) }
+            credentialStore: credentialStore
         )
     }
 

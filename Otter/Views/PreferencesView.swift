@@ -1125,7 +1125,7 @@ private struct AdvancedPreferencesView: View {
                     }
                 ))
                 .disabled(settings.hasManagedMonitoringSettings)
-                SettingsSecondaryText("Finder lists a server twice when a share is mounted through an alias of its name, such as “nas.local” instead of “nas”. Otter reconnects the share through the browsed name and unmounts any second copy of a share it already has mounted.")
+                SettingsSecondaryText("Finder lists a server twice when a share is mounted through an alias of its name, such as “nas.local” instead of “nas”. Otter asks before reconnecting through another name and automatically unmounts any second copy of a share it already has mounted.")
 
                 if settings.hasManagedMonitoringSettings {
                     Label("These monitoring settings are managed by your organization.", systemImage: "checkmark.shield")

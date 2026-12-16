@@ -161,6 +161,7 @@ struct NetworkShare: Identifiable, Codable, Hashable {
     var healthCheck: ShareHealthCheckConfiguration
     var prefersIPv4: Bool
     var cachedIPAddresses: [String]
+    var cachedIPAddressesAreSessionVerified: Bool
     var ipAddressChangeObservations: [IPAddressChangeObservation]
     var createdAt: Date
     var updatedAt: Date
@@ -178,6 +179,7 @@ struct NetworkShare: Identifiable, Codable, Hashable {
         prefersIPv4: Bool = true,
         cachedIPAddresses: [String] = [],
         cachedIPAddress: String? = nil,
+        cachedIPAddressesAreSessionVerified: Bool = false,
         ipAddressChangeObservations: [IPAddressChangeObservation] = [],
         createdAt: Date = Date(),
         updatedAt: Date = Date()
@@ -196,6 +198,7 @@ struct NetworkShare: Identifiable, Codable, Hashable {
         if let cachedIPAddress, !self.cachedIPAddresses.contains(cachedIPAddress) {
             self.cachedIPAddresses.append(cachedIPAddress)
         }
+        self.cachedIPAddressesAreSessionVerified = cachedIPAddressesAreSessionVerified
         self.ipAddressChangeObservations = ipAddressChangeObservations
         self.createdAt = createdAt
         self.updatedAt = updatedAt
@@ -221,6 +224,7 @@ struct NetworkShare: Identifiable, Codable, Hashable {
         case cachedIPAddresses
         // Kept for migration from releases that stored one fallback address.
         case cachedIPAddress
+        case cachedIPAddressesAreSessionVerified
         case ipAddressChangeObservations
         case createdAt
         case updatedAt
@@ -252,6 +256,10 @@ struct NetworkShare: Identifiable, Codable, Hashable {
            let legacyAddress = try container.decodeIfPresent(String.self, forKey: .cachedIPAddress) {
             cachedIPAddresses = [legacyAddress]
         }
+        cachedIPAddressesAreSessionVerified = try container.decodeIfPresent(
+            Bool.self,
+            forKey: .cachedIPAddressesAreSessionVerified
+        ) ?? false
         ipAddressChangeObservations = try container.decodeIfPresent(
             [IPAddressChangeObservation].self,
             forKey: .ipAddressChangeObservations
@@ -280,6 +288,7 @@ struct NetworkShare: Identifiable, Codable, Hashable {
         try container.encode(healthCheck, forKey: .healthCheck)
         try container.encode(prefersIPv4, forKey: .prefersIPv4)
         try container.encode(cachedIPAddresses, forKey: .cachedIPAddresses)
+        try container.encode(cachedIPAddressesAreSessionVerified, forKey: .cachedIPAddressesAreSessionVerified)
         try container.encode(ipAddressChangeObservations, forKey: .ipAddressChangeObservations)
         try container.encode(createdAt, forKey: .createdAt)
         try container.encode(updatedAt, forKey: .updatedAt)
@@ -376,6 +385,9 @@ struct NetworkShare: Identifiable, Codable, Hashable {
         wakeOnLAN.normalize()
         rules.normalize()
         cachedIPAddresses = Self.uniqueValidIPAddresses(cachedIPAddresses)
+        if cachedIPAddresses.isEmpty {
+            cachedIPAddressesAreSessionVerified = false
+        }
         ipAddressChangeObservations = Array(
             ipAddressChangeObservations
                 .filter {
@@ -402,21 +414,31 @@ struct NetworkShare: Identifiable, Codable, Hashable {
         return preferredFamily + alternateFamily
     }
 
-    // Source-compatible access for views and older call sites that only need
-    // the first fallback. New connection code should try orderedCachedIPAddresses.
-    var cachedIPAddress: String? {
-        get { orderedCachedIPAddresses.first }
-        set { cachedIPAddresses = newValue.map { [$0] } ?? [] }
+    /// Only addresses reported by an established mounted session may be used
+    /// as alternate server identities. Older resolver-only caches deliberately
+    /// decode as unverified and are never returned here.
+    var orderedSessionVerifiedIPAddresses: [String] {
+        cachedIPAddressesAreSessionVerified ? orderedCachedIPAddresses : []
     }
 
-    mutating func recordResolvedIPAddress(
+    // Source-compatible access for views and older call sites that only need
+    // the first observation. Connection code must use orderedSessionVerifiedIPAddresses.
+    var cachedIPAddress: String? {
+        get { orderedCachedIPAddresses.first }
+        set {
+            cachedIPAddresses = newValue.map { [$0] } ?? []
+            cachedIPAddressesAreSessionVerified = false
+        }
+    }
+
+    mutating func recordSessionVerifiedIPAddress(
         _ address: String,
         observedAt date: Date = Date()
     ) -> CachedIPAddressUpdate {
-        recordResolvedIPAddresses([address], observedAt: date)
+        recordSessionVerifiedIPAddresses([address], observedAt: date)
     }
 
-    mutating func recordResolvedIPAddresses(
+    mutating func recordSessionVerifiedIPAddresses(
         _ addresses: [String],
         observedAt date: Date = Date()
     ) -> CachedIPAddressUpdate {
@@ -432,6 +454,7 @@ struct NetworkShare: Identifiable, Codable, Hashable {
             normalizedAddresses.insert(retainedAddress, at: 0)
         }
         cachedIPAddresses = normalizedAddresses
+        cachedIPAddressesAreSessionVerified = true
 
         guard let currentAddress = cachedIPAddress else { return .ignored }
         guard let previousAddress else { return .initial }
